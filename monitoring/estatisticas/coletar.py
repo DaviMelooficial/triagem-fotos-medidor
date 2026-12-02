@@ -159,8 +159,10 @@ def rastro_do_servidor(cliente: httpx.Client, url: str, carga_id: str) -> dict[s
 
 
 def coletar(url: str, itens: list[tuple[str, int, str, bytes]], cargas: dict[str, str], aquecer: int, timeout: float,
-            vigiar: bool = False, fator: float = 2.0) -> list[dict]:
-    linhas = []
+            vigiar: bool = False, fator: float = 2.0, linhas: list[dict] | None = None) -> list[dict]:
+    """Envia os pedidos e devolve as linhas do lado do cliente. Se `linhas` for passada, ela é preenchida durante a
+    corrida: quem chamou continua com o que já foi medido mesmo se a coleta for interrompida no meio."""
+    linhas = [] if linhas is None else linhas
     with httpx.Client(timeout=timeout) as cliente:
         estado = estado_maquina()
         print(f"  máquina no início: {estado}", flush=True)
@@ -180,19 +182,26 @@ def coletar(url: str, itens: list[tuple[str, int, str, bytes]], cargas: dict[str
                 **estado, "alarme_latencia": 0,
             })
             if corrida % BLOCO == 0 or corrida == len(itens):
+                bloco = linhas[-(corrida % BLOCO or BLOCO):]  # o último bloco pode ser incompleto: não toca no anterior
                 estado = estado_maquina()  # lido entre pedidos, fora da medida
-                for linha in linhas[-BLOCO:]:
-                    linha.update(estado)  # o estado do fim do bloco vale para o bloco
-                mediana = statistics.median(x["tempo_cliente_ms"] for x in linhas[-BLOCO:])
+                for linha in bloco:
+                    linha.update(estado)  # o estado lido no fim do bloco vale para o bloco
+                mediana = statistics.median(x["tempo_cliente_ms"] for x in bloco)
                 print(f"  {corrida}/{len(itens)} ({time.perf_counter() - inicio:.0f} s; mediana do bloco {mediana:.0f} ms; "
                       f"{estado['energia']}, lowpowermode {estado['pouca_energia']}, térmico {estado['termico']})", flush=True)
                 conferir_energia(estado, corrida, vigiar)
                 lento = alarme_latencia(linhas, fator)
                 if lento is not None:
-                    for linha in linhas[-BLOCO:]:
+                    for linha in bloco:
                         linha["alarme_latencia"] = 1
                     print(f"  ALARME: mediana do bloco {lento:.0f} ms > {fator:g}x a do primeiro bloco (segue; fica registrado)", flush=True)
-        servidor = {}
+    return linhas
+
+
+def juntar_rastro(url: str, linhas: list[dict], cargas: dict[str, str], timeout: float = 60) -> None:
+    """Acrescenta a cada linha as variáveis do rastro do servidor (linha "resposta" com o mesmo request_id)."""
+    servidor = {}
+    with httpx.Client(timeout=timeout) as cliente:
         for carga_id in set(cargas.values()):
             servidor.update(rastro_do_servidor(cliente, url, carga_id))
     sem_rastro = 0
@@ -202,13 +211,12 @@ def coletar(url: str, itens: list[tuple[str, int, str, bytes]], cargas: dict[str
             sem_rastro += 1
             continue
         if do_log.get("entrada.sha256") not in (None, linha["sha256"]):
-            sys.exit(f"pedido {linha['ordem_corrida']}: sha256 do servidor difere do enviado")
+            raise ValueError(f"pedido {linha['ordem_corrida']}: sha256 do servidor difere do enviado")
         linha.update({k: v for k, v in do_log.items() if k not in IGNORAR_DO_LOG})
         if isinstance(do_log.get("latencia_total_s"), (int, float)):
             linha["latencia_servidor_ms"] = round(do_log["latencia_total_s"] * 1000, 2)
     if sem_rastro:
         print(f"ATENÇÃO: {sem_rastro} pedidos sem linha no rastro do servidor")
-    return linhas
 
 
 def gravar(arquivo: Path, linhas: list[dict]) -> None:
@@ -233,25 +241,44 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--aquecer", type=int, default=0, help="pedidos descartados antes da coleta (fotos de exemplos/)")
     parser.add_argument("--timeout", type=float, default=900)
     parser.add_argument("--vigiar", action="store_true", help="(macOS) aborta sem gravar se sair da tomada ou ligar o modo de pouca energia")
+    parser.add_argument("--sobrescrever", action="store_true", help="permite trocar as coletas versionadas de coletas/")
     parser.add_argument("--fator", type=float, default=2.0, help="alarme de latência: bloco com mediana acima de fator x a do primeiro")
     args = parser.parse_args(argv)
 
+    if args.vigiar and sys.platform != "darwin":
+        sys.exit("--vigiar: plataforma não suportada (a leitura de energia usa o pmset do macOS). Rode sem --vigiar.")
     conjuntos = CONJUNTOS if args.conjunto == "ambos" else (args.conjunto,)
     por_conjunto = {c: fotos_reais(c, args.listas) if args.fonte == "real" else fotos_publicas(c, args.n, args.seed) for c in conjuntos}
     agora = f"{datetime.now():%Y%m%dT%H%M%S}"
     cargas = {c: f"est-{c}-{args.fonte}-{agora}" for c in conjuntos}
     pasta = args.pasta or (COLETAS_REAIS if args.fonte == "real" else SAIDA_LOCAL)
     prefixo = args.prefixo if args.prefixo is not None else ("" if args.fonte == "real" else "publico_")
+    existentes = [pasta / f"{prefixo}{c}.csv" for c in conjuntos if (pasta / f"{prefixo}{c}.csv").is_file()]
+    if existentes and pasta.resolve() == COLETAS_REAIS.resolve() and not args.sobrescrever:
+        sys.exit(f"{', '.join(str(e) for e in existentes)} já existe(m): são as coletas versionadas da entrega. "
+                 "Use --pasta para gravar em outro lugar, ou --sobrescrever para trocar de propósito.")
     itens = ordem_da_corrida(por_conjunto, args.seed)
     print(f"{len(itens)} pedidos em série para {args.url}/extrair ({', '.join(f'{c}: {len(f)}' for c, f in por_conjunto.items())}, "
           f"intercalados com seed {args.seed}); carga_id = {cargas}", flush=True)
     comeco = datetime.now().astimezone()
+    arquivos = {c: pasta / f"{prefixo}{c}.csv" for c in conjuntos}
+    linhas: list[dict] = []
     try:
-        linhas = coletar(args.url, itens, cargas, args.aquecer, args.timeout, args.vigiar, args.fator)
+        coletar(args.url, itens, cargas, args.aquecer, args.timeout, args.vigiar, args.fator, linhas)
     except ColetaAbortada as erro:
         sys.exit(f"ABORTADA: {erro}. Nada foi gravado.")
-    for conjunto in conjuntos:
-        arquivo = pasta / f"{prefixo}{conjunto}.csv"
+    except KeyboardInterrupt:
+        for conjunto, arquivo in arquivos.items():
+            gravar(arquivo.with_suffix(".parcial.csv"), [x for x in linhas if x["conjunto"] == conjunto])
+        sys.exit(f"Interrompida no pedido {len(linhas)}: o que foi medido está em *.parcial.csv em {pasta} (sem o rastro do servidor).")
+    # Grava já o lado do cliente: se juntar o rastro falhar, a coleta não se perde.
+    for conjunto, arquivo in arquivos.items():
+        gravar(arquivo, [x for x in linhas if x["conjunto"] == conjunto])
+    try:
+        juntar_rastro(args.url, linhas, cargas)
+    except (httpx.HTTPError, ValueError) as erro:
+        sys.exit(f"Os tempos do cliente foram gravados em {pasta}, mas juntar o rastro do servidor falhou: {erro}")
+    for conjunto, arquivo in arquivos.items():
         gravar(arquivo, [x for x in linhas if x["conjunto"] == conjunto])
         status = {}
         for linha in linhas:

@@ -329,3 +329,69 @@ def test_resumo_csv_tem_uma_coluna_por_campo_e_iqr_certo(tmp_path):
         assert float(linha["iqr"]) == pytest.approx(float(linha["p75"]) - float(linha["p25"]), abs=0.02)
         assert float(linha["ic95_p95_baixo"]) <= float(linha["p95"]) <= float(linha["ic95_p95_alto"])
 
+
+# ---------- coleta: robustez (sem servidor: enviar e rastro simulados) ----------
+
+@pytest.fixture
+def coleta_falsa(monkeypatch):
+    """Troca a rede e o pmset por versões falsas; cada leitura do estado da máquina devolve um número novo."""
+    leituras = iter(range(1, 1000))
+    monkeypatch.setattr(coletar, "estado_maquina",
+                        lambda: {"energia": "AC", "pouca_energia": "0", "termico": f"leitura{next(leituras)}"})
+    pedidos = iter(range(1, 1000))
+    monkeypatch.setattr(coletar, "enviar", lambda cliente, url, bruto, carga: (200, 5.0, 6.0, f"id{next(pedidos)}"))
+    monkeypatch.setattr(coletar, "rastro_do_servidor", lambda cliente, url, carga: {})
+    return monkeypatch
+
+
+def test_ultimo_bloco_incompleto_nao_sobrescreve_o_anterior(coleta_falsa, tmp_path):
+    coletar.main(["--fonte", "publico", "--n", "6", "--pasta", str(tmp_path), "--prefixo", "x_"])
+    linhas = [x for c in ("referencia", "producao") for x in csv.DictReader((tmp_path / f"x_{c}.csv").open())]
+    termico = {int(x["ordem_corrida"]): x["termico"] for x in linhas}
+    # leitura1 = início; leitura2 = fim do bloco 1..10; leitura3 = fim do bloco incompleto 11..12
+    assert {termico[i] for i in range(1, 11)} == {"leitura2"}
+    assert termico[11] == termico[12] == "leitura3"
+
+
+def test_tempos_do_cliente_ficam_gravados_se_o_rastro_falhar(coleta_falsa, tmp_path):
+    def falha(*_):
+        raise ValueError("sha256 do servidor difere do enviado")
+
+    coleta_falsa.setattr(coletar, "juntar_rastro", falha)
+    with pytest.raises(SystemExit, match="tempos do cliente foram gravados"):
+        coletar.main(["--fonte", "publico", "--n", "6", "--pasta", str(tmp_path), "--prefixo", "x_"])
+    for conjunto in ("referencia", "producao"):
+        linhas = list(csv.DictReader((tmp_path / f"x_{conjunto}.csv").open()))
+        assert len(linhas) == 6 and all(float(x["tempo_cliente_ms"]) == 5.0 for x in linhas)
+
+
+def test_ctrl_c_grava_parcial(coleta_falsa, tmp_path):
+    pedidos = iter(range(1, 1000))
+
+    def envia_ate_o_quinto(cliente, url, bruto, carga):
+        n = next(pedidos)
+        if n == 5:
+            raise KeyboardInterrupt
+        return 200, 5.0, 6.0, f"id{n}"
+
+    coleta_falsa.setattr(coletar, "enviar", envia_ate_o_quinto)
+    with pytest.raises(SystemExit, match="Interrompida no pedido 4"):
+        coletar.main(["--fonte", "publico", "--n", "6", "--pasta", str(tmp_path), "--prefixo", "x_"])
+    parciais = [x for c in ("referencia", "producao") for x in csv.DictReader((tmp_path / f"x_{c}.parcial.csv").open())]
+    assert len(parciais) == 4 and not (tmp_path / "x_referencia.csv").exists()
+
+
+def test_nao_sobrescreve_coletas_versionadas_sem_pedir(coleta_falsa, tmp_path):
+    coleta_falsa.setattr(coletar, "COLETAS_REAIS", tmp_path)
+    (tmp_path / "x_referencia.csv").write_text("dados que valem nota\n")
+    with pytest.raises(SystemExit, match="--sobrescrever"):
+        coletar.main(["--fonte", "publico", "--n", "6", "--pasta", str(tmp_path), "--prefixo", "x_"])
+    assert (tmp_path / "x_referencia.csv").read_text() == "dados que valem nota\n"
+    coletar.main(["--fonte", "publico", "--n", "6", "--pasta", str(tmp_path), "--prefixo", "x_", "--sobrescrever"])
+    assert len(list(csv.DictReader((tmp_path / "x_referencia.csv").open()))) == 6
+
+
+def test_vigiar_fora_do_macos_recusa_com_mensagem_clara(monkeypatch):
+    monkeypatch.setattr(coletar.sys, "platform", "linux")
+    with pytest.raises(SystemExit, match="plataforma não suportada"):
+        coletar.main(["--fonte", "publico", "--n", "2", "--vigiar"])
