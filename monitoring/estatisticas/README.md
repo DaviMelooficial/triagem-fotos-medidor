@@ -97,14 +97,13 @@ just serve-simulado               # ou: BACKEND=simulado uv run bentoml serve se
 Terminal 2:
 
 ```bash
-just estatisticas-publico         # 150 + 150 pedidos (~2 min cada) e os dois relatórios em saida/publico/
+just estatisticas-publico         # 150 + 150 pedidos intercalados (~5 min) e os dois relatórios em saida/publico/
 ```
 
 Sem just (Mac/Linux; no PowerShell troque `\` por `` ` `` no fim das linhas e use `$env:BACKEND="simulado"`):
 
 ```bash
-uv run python monitoring/estatisticas/coletar.py --conjunto referencia --fonte publico --n 150 --url http://localhost:3000
-uv run python monitoring/estatisticas/coletar.py --conjunto producao --fonte publico --n 150 --url http://localhost:3000
+uv run python monitoring/estatisticas/coletar.py --fonte publico --n 150 --url http://localhost:3000
 uv run python monitoring/estatisticas/relatorio_latencia.py --entrada monitoring/estatisticas/saida --prefixo publico_ \
     --saida monitoring/estatisticas/saida/publico --sla-ms 400 --sla-ms 1500
 uv run python monitoring/estatisticas/relatorio_drift.py --entrada monitoring/estatisticas/saida --prefixo publico_ \
@@ -123,18 +122,18 @@ grupo (colunas `nome_arquivo`, `lote`, `cena`, `legivel`, `leitura`, `motivo`).
 ```bash
 # 1) sorteia os conjuntos (seed 2026): listas em dados/estatisticas/ (fora do git) e coletas/manifesto.csv
 just conjuntos "<pasta com as pastas de lote>" "<consolidado da rotulagem>.csv"
-# 2) com "just serve" aberto em outro terminal: 2 pedidos de aquecimento descartados e os 150 da referência; depois a produção
-just coletar referencia real --aquecer 2
-just coletar producao real --aquecer 1
+# 2) com "just serve" aberto em outro terminal: 2 pedidos de aquecimento descartados e os 300 intercalados
+just coletar real --aquecer 2 --vigiar
 # 3) relatórios e dashboard, como no caminho A
 ```
 
 Sem just: `uv run python monitoring/estatisticas/montar_conjuntos.py --base "<pasta>" --rotulos "<csv>"` e
-`uv run python monitoring/estatisticas/coletar.py --conjunto referencia --url http://localhost:3000 --aquecer 2`.
+`uv run python monitoring/estatisticas/coletar.py --url http://localhost:3000 --aquecer 2 --vigiar`.
 
 Cuidados que valeram nesta coleta: rodar na tomada e sem modo de pouca energia (na bateria com o modo ligado a mesma foto
-levou ~3× mais: ver [RELATORIO.md](RELATORIO.md#máquina-e-condições)); não usar o Ollama nem rodar testes pesados durante
-a coleta (disputam a GPU/CPU e entram na latência); `caffeinate -dis` no Mac para a máquina não dormir.
+levou ~3× mais: ver [RELATORIO.md](RELATORIO.md#máquina-e-condições); `--vigiar` aborta se isso mudar no meio); não usar
+o Ollama nem rodar testes pesados durante a coleta (disputam a GPU/CPU e entram na latência); `caffeinate -dis` no Mac
+para a máquina não dormir.
 
 ## Referência de cada script
 
@@ -169,26 +168,39 @@ vazio na produção). Nenhum nome de arquivo, número de medidor ou leitura.
 
 | argumento | padrão | o quê |
 |---|---|---|
-| `--conjunto` | obrigatório | `referencia` ou `producao` |
-| `--fonte` | `real` | `real` (lista de `montar_conjuntos.py`) ou `publico` (exemplos/ + variações) |
+| `--conjunto` | `ambos` | `ambos` (intercalados numa corrida só), `referencia` ou `producao` |
+| `--fonte` | `real` | `real` (listas de `montar_conjuntos.py`) ou `publico` (exemplos/ + variações) |
 | `--url` | `http://localhost:3000` | onde o serviço está |
-| `--n`, `--seed` | 150, 2026 | só no `publico` |
+| `--n` | 150 | só no `publico` |
+| `--seed` | 2026 | fotos do `publico` e a ordem da corrida |
 | `--listas` | `dados/estatisticas/` | só no `real` |
-| `--saida` | `coletas/<conjunto>.csv` (real) ou `saida/publico_<conjunto>.csv` | CSV gravado |
-| `--aquecer` | 0 | pedidos descartados antes, com outro `carga_id` (o primeiro pedido carrega o modelo na GPU) |
+| `--pasta`, `--prefixo` | `coletas/` e vazio (real); `saida/` e `publico_` (público) | onde gravar `<prefixo>referencia.csv` e `<prefixo>producao.csv` |
+| `--aquecer` | 0 | pedidos descartados antes (fotos de exemplos/; o primeiro carrega o modelo na GPU) |
 | `--timeout` | 900 | segundos por pedido |
-| `--carga-id` | `est-<conjunto>-<fonte>-<data e hora>` | vai no cabeçalho `X-Carga-Id` e no log do servidor |
+| `--vigiar` | desligado | (macOS) aborta **sem gravar** se a máquina sair da tomada ou ligar o modo de pouca energia |
+| `--fator` | 2 | alarme de latência: bloco de 10 pedidos com mediana acima de `fator` × a do primeiro bloco |
 
-Um pedido por vez (o serviço atende um por vez: em paralelo, o tempo medido incluiria a fila). Por pedido mede o tempo
-**no cliente** com `time.perf_counter` (do envio ao último byte da resposta, em ms) e guarda a diferença para o relógio
-de parede (`parede_menos_cliente_ms`, que denuncia se a máquina dormiu no meio). No fim pede ao servidor
-`GET /monitor/variaveis?carga_id=...` e junta, pelo `x-request-id`, a linha `resposta` do rastro: `latencia_total_s`
-(vira `latencia_servidor_ms`) e todas as variáveis de entrada e saída. Confere que o sha256 que o servidor viu é o da
-foto enviada. A resposta do serviço (que tem número e leitura) não é gravada.
+**Intercalação.** Os 300 pedidos (150 de cada conjunto) são embaralhados juntos com a seed e enviados **um por vez**
+(o serviço atende um por vez: em paralelo, o tempo medido incluiria a fila). Assim os dois conjuntos são medidos sob o
+mesmo estado da máquina: se ela esquenta e fica mais lenta ao longo da corrida, os dois sofrem igual, e a diferença de
+latência entre eles é do conjunto, não da hora. Cada pedido leva no `X-Carga-Id` o rótulo do seu conjunto
+(`est-<conjunto>-<fonte>-<data e hora>`).
 
-Colunas do CSV: `conjunto, ordem, sha256, http_status, tempo_cliente_ms, parede_menos_cliente_ms, request_id, carga_id,
-latencia_servidor_ms` + as do rastro (`backend`, `modelo`, `n_respostas`, `status`, `latencia_total_s`, `entrada.*`,
-`saida.*`; dicionário em [monitoring/README.md](../README.md#dicionário-de-variáveis)).
+**Medida.** Por pedido, o tempo **no cliente** com `time.perf_counter` (do envio ao último byte da resposta, em ms) e a
+diferença para o relógio de parede (`parede_menos_cliente_ms`, que denuncia se a máquina dormiu no meio). No fim pede ao
+servidor `GET /monitor/variaveis?carga_id=...` e junta, pelo `x-request-id`, a linha `resposta` do rastro:
+`latencia_total_s` (vira `latencia_servidor_ms`) e todas as variáveis de entrada e saída. Confere que o sha256 que o
+servidor viu é o da foto enviada. A resposta do serviço (que tem número e leitura) não é gravada.
+
+**Vigia.** A cada 10 pedidos lê, pelo `pmset` (sem sudo), a fonte de energia, o `lowpowermode` e o aviso térmico, e
+grava em cada linha do bloco. Com `--vigiar`, energia fora de "AC" ou `lowpowermode` ≠ 0 aborta a coleta sem gravar nada.
+A latência só **alarma** (coluna `alarme_latencia` e aviso na tela): ficar mais lento sob carga contínua é comportamento
+real do servidor e vai para o relatório.
+
+Colunas do CSV: `conjunto, ordem, ordem_corrida, segundos_desde_inicio, sha256, http_status, tempo_cliente_ms,
+parede_menos_cliente_ms, request_id, carga_id, energia, pouca_energia, termico, alarme_latencia, latencia_servidor_ms`
++ as do rastro (`backend`, `modelo`, `n_respostas`, `status`, `latencia_total_s`, `entrada.*`, `saida.*`; dicionário em
+[monitoring/README.md](../README.md#dicionário-de-variáveis)).
 
 ### `relatorio_latencia.py`
 
@@ -197,7 +209,7 @@ latencia_servidor_ms` + as do rastro (`backend`, `modelo`, `n_respostas`, `statu
 | `--entrada` | `coletas/` | pasta com `referencia.csv` e `producao.csv` |
 | `--prefixo` | vazio | prefixo dos CSVs (`publico_`) |
 | `--saida` | `saida/` | onde gravar |
-| `--sla-ms` | 400 e 15000 | limite do SLA em ms; repita para vários |
+| `--sla-ms` | 400 e 20000 | limite do SLA em ms; repita para vários |
 | `--percentil-sla` | 95 | percentil do SLA |
 
 Só pedidos com HTTP 200 (os outros são contados à parte). Grupos: referência, produção e total, cada um medido no
@@ -205,8 +217,10 @@ cliente e no servidor. Estatísticas: n, mín, p25, p50, p75, p90, p95, p99, má
 IC 95 % do p95 e do p99 (bootstrap, 10.000 reamostras, seed 0).
 **Percentil**: `numpy.quantile(..., method="linear")`, tipo 7 de Hyndman e Fan (1996): posição h = (n − 1)q + 1 na
 amostra ordenada, com interpolação linear (o mesmo do R e do PERCENTIL.INC do Excel). Saídas: `latencia.md`,
-`latencia_resumo.csv`, `latencia_boxplot.svg` (hastes de 1,5 IQR, Tukey) e `latencia_violino.svg` (densidade por
-kernel, com traços em mín, mediana, p95, p99 e máx). Os gráficos são SVG porque a regra de privacidade do repositório
+`latencia_resumo.csv`, `latencia_boxplot.svg` (hastes de 1,5 IQR, Tukey), `latencia_violino.svg` (densidade por
+kernel, com traços em mín, mediana, p95, p99 e máx) e, se a coleta foi intercalada, `latencia_ordem.svg` (tempo de cada
+pedido pela ordem da corrida, com a mediana móvel de 10) e a tabela por bloco de 10 pedidos (mediana, 1ª chamada ao
+modelo e as demais, energia, aviso térmico, alarme). Os gráficos são SVG porque a regra de privacidade do repositório
 não aceita `.png` fora de `exemplos/`.
 
 ### `relatorio_drift.py`
@@ -255,7 +269,7 @@ usa decis. Aqui seguimos a regra do enunciado: contínua → KS, discreta → PS
 
 `just dashboard` (ou `uv run streamlit run monitoring/estatisticas/dashboard.py`). Barra lateral: pasta e prefixo dos
 CSVs; ponto de medida (cliente/servidor), percentil e limite do SLA (slider); variável extra para comparar. Corpo:
-tabela de percentis com IC, cartão do SLA (verde/vermelho), boxplot e violino; `entrada.media_l` com cartão do KS, D,
+tabela de percentis com IC, cartão do SLA (verde/vermelho), boxplot, violino e o tempo por ordem do pedido; `entrada.media_l` com cartão do KS, D,
 p-valor, valor crítico e a ECDF; `saida.confianca_geral` com cartão do PSI, KL nos dois sentidos, tabela por faixa e
 barras; e a variável escolhida, com o teste que a regra indica. Cartões no estilo das aulas 003/008 (INCONCLUSIVO com
 menos de 8 amostras). Lê só os CSVs: não precisa do serviço, das fotos nem de GPU.
@@ -269,6 +283,7 @@ uv run pytest tests/test_estatisticas.py -v     # ou: just testar-monitoramento 
 Conferem: percentis tipo 7 contra conta a mão; IC bootstrap reproduzível e mais largo no p99; SLA; D e p-valor iguais ao
 `scipy.stats.ks_2samp` (com empates) e o valor crítico; PSI contra conta a mão e PSI = KL(p‖q) + KL(q‖p), inclusive com
 faixa vazia; a regra contínua/discreta em 10 casos; que a montagem não deixa sair nome de arquivo, lote nem leitura e
-pula JPEG quebrado; os dois relatórios sobre CSVs sintéticos; a coleta pública contra o serviço de verdade no modo
-simulado; e o dashboard subindo (`streamlit.testing.v1.AppTest`) sobre CSVs sintéticos e sobre `coletas/`.
+pula JPEG quebrado; os dois relatórios sobre CSVs sintéticos; a coleta pública intercalada contra o serviço de
+verdade no modo simulado (ordem reproduzível, rastro juntado, nada de leitura no CSV); a vigia (energia aborta, latência
+só alarma); e o dashboard subindo (`streamlit.testing.v1.AppTest`) sobre CSVs sintéticos e sobre `coletas/`.
 Nenhum precisa do Ollama.

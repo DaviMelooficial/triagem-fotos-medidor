@@ -236,18 +236,31 @@ def test_fotos_publicas_validas_e_reproduziveis():
             assert foto.format == "JPEG"
 
 
-def test_coleta_publica_junta_rastro_do_servidor(servico_simulado, tmp_path):
+def test_coleta_publica_intercalada_junta_rastro_do_servidor(servico_simulado, tmp_path):
     base, _ = servico_simulado
-    saida = tmp_path / "publico_producao.csv"
-    coletar.main(["--conjunto", "producao", "--fonte", "publico", "--n", "4", "--url", base, "--saida", str(saida)])
-    linhas = list(csv.DictReader(saida.open()))
-    assert len(linhas) == 4
+    coletar.main(["--fonte", "publico", "--n", "6", "--url", base, "--pasta", str(tmp_path), "--prefixo", "x_"])
+    por = {c: list(csv.DictReader((tmp_path / f"x_{c}.csv").open())) for c in ("referencia", "producao")}
+    linhas = por["referencia"] + por["producao"]
+    assert len(por["referencia"]) == len(por["producao"]) == 6
+    assert [x["ordem"] for x in por["referencia"]] == [str(i) for i in range(1, 7)]
+    # intercalados: a ordem da corrida mistura os dois conjuntos e cobre 1..12 sem repetir
+    assert sorted(int(x["ordem_corrida"]) for x in linhas) == list(range(1, 13))
+    corrida = [x["conjunto"] for x in sorted(linhas, key=lambda x: int(x["ordem_corrida"]))]
+    assert corrida != sorted(corrida)
+    assert {x["carga_id"] for x in por["referencia"]}.isdisjoint({x["carga_id"] for x in por["producao"]})
     assert all(x["http_status"] == "200" and x["status"] == "ok" and x["backend"] == "simulado" for x in linhas)
     assert all(float(x["tempo_cliente_ms"]) >= float(x["latencia_servidor_ms"]) > 0 for x in linhas)
-    assert all(x["entrada.media_l"] and x["saida.confianca_geral"] for x in linhas)
+    assert all(x["entrada.media_l"] and x["saida.confianca_geral"] and x["energia"] for x in linhas)
     colunas = set(linhas[0])
-    assert not {c for c in colunas if "leitura" in c and c not in ("saida.leitura_n_digitos", "saida.leitura_suspeita", "saida.confianca_leitura", "saida.votos_distintos_leitura")}
+    permitidas = {"saida.leitura_n_digitos", "saida.leitura_suspeita", "saida.confianca_leitura", "saida.votos_distintos_leitura"}
+    assert not {c for c in colunas if "leitura" in c} - permitidas
     assert "saida.numero_medidor" not in colunas and "nome_arquivo" not in colunas
+
+
+def test_ordem_da_corrida_reproduzivel():
+    fotos = {"referencia": [(f"r{i}", b"") for i in range(20)], "producao": [(f"p{i}", b"") for i in range(20)]}
+    a, b = coletar.ordem_da_corrida(fotos, 7), coletar.ordem_da_corrida(fotos, 7)
+    assert a == b and len(a) == 40 and a != coletar.ordem_da_corrida(fotos, 8)
 
 
 # ---------- dashboard ----------
@@ -280,14 +293,25 @@ def test_dashboard_com_as_coletas_versionadas():
     assert len(app.metric) >= 8
 
 
-def test_coleta_aborta_se_a_maquina_muda_de_estado():
-    linhas = [{"ordem": i, "tempo_cliente_ms": 6000.0, "energia": "AC", "pouca_energia": "0"} for i in range(1, 21)]
-    coletar.conferir_bloco(linhas, vigiar=True, fator=2)  # estável: segue
-    lento = linhas[:10] + [dict(x, tempo_cliente_ms=12500.0) for x in linhas[10:]]
-    with pytest.raises(coletar.ColetaAbortada, match="mediana do bloco"):
-        coletar.conferir_bloco(lento, vigiar=True, fator=2)
-    for chave, valor in (("energia", "bateria"), ("pouca_energia", "1")):
-        mudou = linhas[:-1] + [dict(linhas[-1], **{chave: valor})]
-        with pytest.raises(coletar.ColetaAbortada, match="energia mudou"):
-            coletar.conferir_bloco(mudou, vigiar=True, fator=2)
-    coletar.conferir_bloco(lento, vigiar=False, fator=2)  # sem --vigiar não aborta
+def test_vigia_aborta_por_energia_e_so_alarma_por_latencia():
+    linhas = [{"tempo_cliente_ms": 6000.0} for _ in range(20)]
+    assert coletar.alarme_latencia(linhas, 2) is None
+    lento = linhas[:10] + [{"tempo_cliente_ms": 12500.0} for _ in range(10)]
+    assert coletar.alarme_latencia(lento, 2) == 12500.0
+    assert coletar.alarme_latencia(lento[:15], 2) is None  # só em bloco completo
+    ok = {"energia": "AC", "pouca_energia": "0", "termico": "sem_aviso"}
+    coletar.conferir_energia(ok, 10, vigiar=True)
+    for mudanca in ({"energia": "bateria"}, {"pouca_energia": "1"}):
+        with pytest.raises(coletar.ColetaAbortada, match="energia no pedido 10"):
+            coletar.conferir_energia({**ok, **mudanca}, 10, vigiar=True)
+        coletar.conferir_energia({**ok, **mudanca}, 10, vigiar=False)
+
+
+def test_psi_laplace_conta_a_mao_e_limita_faixa_vazia():
+    r = est.comparar(["1"] * 10 + ["0.67"] * 10, ["1"] * 10 + ["0.67"] * 5 + ["0.33"] * 5)
+    # faixas 0.33, 0.67, 1: ref (0, 10, 10), prod (5, 5, 10); Laplace soma 0,5 em cada contagem
+    p = np.array([0.5, 10.5, 10.5]) / 21.5
+    q = np.array([5.5, 5.5, 10.5]) / 21.5
+    assert r["psi_laplace"] == pytest.approx(float(((q - p) * np.log(q / p)).sum()))
+    assert r["psi_laplace"] == pytest.approx(r["kl_simetrizada_laplace"])
+    assert r["psi"] > 3 * r["psi_laplace"]  # com eps = 1e-6 a faixa vazia domina

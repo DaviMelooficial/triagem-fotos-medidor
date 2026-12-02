@@ -126,9 +126,9 @@ privacidade:
 conjuntos BASE ROTULOS *opcoes="":
     uv run python monitoring/estatisticas/montar_conjuntos.py --base "{{BASE}}" --rotulos "{{ROTULOS}}" {{opcoes}}
 
-# Submete um conjunto (referencia ou producao) ao /extrair na PORTA_API, em série; fonte real ou publico
-coletar conjunto fonte="real" *opcoes="":
-    uv run python monitoring/estatisticas/coletar.py --conjunto {{conjunto}} --fonte {{fonte}} --url http://localhost:{{PORTA_API}} {{opcoes}}
+# Submete referência e produção intercaladas ao /extrair na PORTA_API, em série; fonte real ou publico
+coletar fonte="real" *opcoes="":
+    uv run python monitoring/estatisticas/coletar.py --fonte {{fonte}} --url http://localhost:{{PORTA_API}} {{opcoes}}
 
 # Percentis, IC, SLA, boxplot e violino do tempo de resposta (padrão: lê coletas/, grava em saida/)
 latencia *opcoes="":
@@ -140,8 +140,7 @@ drift *opcoes="":
 
 # Caminho 100 % reproduzível, sem fotos reais: precisa de "just serve-simulado" aberto em outro terminal
 estatisticas-publico n="150":
-    uv run python monitoring/estatisticas/coletar.py --conjunto referencia --fonte publico --n {{n}} --url http://localhost:{{PORTA_API}}
-    uv run python monitoring/estatisticas/coletar.py --conjunto producao --fonte publico --n {{n}} --url http://localhost:{{PORTA_API}}
+    uv run python monitoring/estatisticas/coletar.py --fonte publico --n {{n}} --url http://localhost:{{PORTA_API}}
     uv run python monitoring/estatisticas/relatorio_latencia.py --entrada monitoring/estatisticas/saida --prefixo publico_ --saida monitoring/estatisticas/saida/publico --sla-ms 400 --sla-ms 1500
     uv run python monitoring/estatisticas/relatorio_drift.py --entrada monitoring/estatisticas/saida --prefixo publico_ --saida monitoring/estatisticas/saida/publico
 

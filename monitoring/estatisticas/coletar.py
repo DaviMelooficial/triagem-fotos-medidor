@@ -1,4 +1,9 @@
-"""Submete um conjunto (referência ou produção) ao POST /extrair, em série, e registra o tempo de resposta.
+"""Submete os conjuntos de referência e de produção ao POST /extrair, em série, e registra o tempo de resposta.
+
+Com --conjunto ambos (o padrão), os pedidos dos dois conjuntos vão INTERCALADOS numa corrida só, em ordem aleatória com
+seed fixa: os dois conjuntos são medidos sob o mesmo estado da máquina (aquecimento da GPU, energia, outras cargas), e
+a diferença de latência entre eles passa a ser do conjunto, não da hora em que foi medido. Cada pedido leva no
+cabeçalho X-Carga-Id o rótulo do seu conjunto.
 
 Para cada pedido mede, no CLIENTE, o tempo entre mandar e receber a resposta inteira (time.perf_counter, em ms) e
 guarda também o relógio de parede (time.time): se o computador dormir no meio, perf_counter no macOS não conta o sono
@@ -6,21 +11,26 @@ e as duas medidas se separam (a coluna parede_menos_cliente_ms denuncia). Depois
 (GET /monitor/variaveis?carga_id=...) a linha "resposta" de cada pedido, pelo x-request-id, e junta as variáveis de
 entrada e de saída e a latência medida pelo servidor (latencia_total_s).
 
-O CSV gravado é anônimo: sha256 da foto, ordem, status, tempos e as variáveis do log (que já não guarda nome de
+Vigia da máquina (macOS, pelo pmset, sem sudo), a cada 10 pedidos da corrida, gravada em cada linha:
+- energia (AC/bateria) e modo de pouca energia: com --vigiar, sair de AC ou ligar o modo ABORTA a coleta sem gravar
+  nada (tempos de estados diferentes não são comparáveis);
+- aviso térmico do pmset -g therm e o tempo desde o início da corrida;
+- alarme de latência: mediana do bloco acima de --fator x a do primeiro bloco. Só registra e avisa (o aquecimento
+  sob carga contínua é comportamento real do servidor e entra no relatório).
+
+O CSV gravado é anônimo: sha256 da foto, ordens, status, tempos e as variáveis do log (que já não guarda nome de
 arquivo, número do medidor nem leitura). A resposta do serviço (com número e leitura) é descartada.
 
 Fontes das fotos (--fonte):
-  real     (padrão) lê a lista montada por montar_conjuntos.py (dados/estatisticas/<conjunto>.csv, fora do git);
+  real     (padrão) lê as listas montadas por montar_conjuntos.py (dados/estatisticas/<conjunto>.csv, fora do git);
   publico  100 % reproduzível, sem fotos reais: as 4 fotos de exemplos/ com variações feitas em memória
            (monitoring/variacoes.py). Referência = variações leves; produção = 70 % leves + 30 % de drift
            (escura, estourada, borrada, P&B, pequena, girada). Pensado para o modo simulado (BACKEND=simulado).
 
 Uso:
-  uv run python monitoring/estatisticas/coletar.py --conjunto referencia --url http://localhost:3000
-  uv run python monitoring/estatisticas/coletar.py --conjunto producao --fonte publico --n 150 --url http://localhost:3000
-  (--aquecer 2 manda antes 2 pedidos descartados, com outro carga_id, para o modelo já estar carregado na GPU;
-   --vigiar, no macOS, confere a energia a cada 10 pedidos e aborta sem gravar se a máquina mudar de estado ou
-   ficar mais lenta que 2x o primeiro bloco: tempos de estados diferentes não são comparáveis)
+  uv run python monitoring/estatisticas/coletar.py --url http://localhost:3000 --aquecer 2 --vigiar
+  uv run python monitoring/estatisticas/coletar.py --fonte publico --n 150 --url http://localhost:3000
+Saída: <pasta>/<prefixo>referencia.csv e <pasta>/<prefixo>producao.csv (padrão: coletas/ no real, saida/publico_ no público).
 """
 
 import argparse
@@ -45,44 +55,50 @@ import variacoes  # noqa: E402
 LISTAS_PADRAO = RAIZ / "dados" / "estatisticas"
 COLETAS_REAIS = AQUI / "coletas"  # versionado: os números do relatório
 SAIDA_LOCAL = AQUI / "saida"  # fora do git: coletas do caminho público ou de quem refizer
-COLUNAS_CLIENTE = ["conjunto", "ordem", "sha256", "http_status", "tempo_cliente_ms", "parede_menos_cliente_ms", "request_id", "carga_id",
-                   "energia", "pouca_energia"]
-BLOCO = 10  # a cada BLOCO pedidos: confere a energia e a latência do bloco
+CONJUNTOS = ("referencia", "producao")
+COLUNAS_CLIENTE = ["conjunto", "ordem", "ordem_corrida", "segundos_desde_inicio", "sha256", "http_status", "tempo_cliente_ms",
+                   "parede_menos_cliente_ms", "request_id", "carga_id", "energia", "pouca_energia", "termico", "alarme_latencia"]
+# Do rastro do servidor: tudo menos o que repete o que já temos ou não serve à análise.
+IGNORAR_DO_LOG = {"ts_epoch", "evento", "versao_log", "endpoint", "request_id", "carga_id", "entrada.sha256", "erro_msg"}
+BLOCO = 10  # a cada BLOCO pedidos da corrida: lê energia e estado térmico e compara a latência do bloco
 
 
 class ColetaAbortada(RuntimeError):
-    """O estado da máquina mudou no meio da coleta: os tempos deixariam de ser comparáveis."""
+    """A energia da máquina mudou no meio da coleta: os tempos deixariam de ser comparáveis."""
 
 
-def estado_energia() -> tuple[str, str]:
-    """("AC" | "bateria" | "?", "0" | "1" | "?") pelo pmset do macOS; ("?", "?") em outro sistema."""
-    if sys.platform != "darwin":
-        return "?", "?"
+def _pmset(*argumentos: str) -> str:
     try:
-        bateria = subprocess.run(["pmset", "-g", "batt"], capture_output=True, text=True, timeout=10).stdout
-        ajustes = subprocess.run(["pmset", "-g"], capture_output=True, text=True, timeout=10).stdout
+        return subprocess.run(["pmset", *argumentos], capture_output=True, text=True, timeout=10).stdout
     except (OSError, subprocess.SubprocessError):
-        return "?", "?"
-    fonte = "AC" if "AC Power" in bateria else "bateria" if "Battery Power" in bateria else "?"
+        return ""
+
+
+def estado_maquina() -> dict:
+    """energia ("AC" | "bateria" | "?"), pouca_energia ("0" | "1" | "?") e termico ("sem_aviso", o aviso, ou "?")."""
+    if sys.platform != "darwin":
+        return {"energia": "?", "pouca_energia": "?", "termico": "?"}
+    bateria, ajustes, termico = _pmset("-g", "batt"), _pmset("-g"), _pmset("-g", "therm")
+    energia = "AC" if "AC Power" in bateria else "bateria" if "Battery Power" in bateria else "?"
     pouca = next((linha.split()[-1] for linha in ajustes.splitlines() if linha.strip().startswith("lowpowermode")), "?")
-    return fonte, pouca
+    avisos = [linha.strip() for linha in termico.splitlines() if linha.strip() and not linha.strip().startswith("Note: No ")]
+    avisos = [a for a in avisos if not a.startswith("Note:")]
+    return {"energia": energia, "pouca_energia": pouca, "termico": " / ".join(avisos)[:120] if avisos else ("sem_aviso" if termico else "?")}
 
 
-def conferir_bloco(linhas: list[dict], vigiar: bool, fator: float) -> None:
-    """Aborta se a energia saiu de AC/sem pouca energia, ou se a mediana do último bloco passou de fator x a do primeiro."""
-    if not vigiar:
-        return
-    fonte, pouca = linhas[-1]["energia"], linhas[-1]["pouca_energia"]
-    if fonte != "AC" or pouca != "0":
-        raise ColetaAbortada(f"energia mudou no pedido {linhas[-1]['ordem']}: fonte={fonte}, lowpowermode={pouca}")
-    if len(linhas) >= 2 * BLOCO and len(linhas) % BLOCO == 0:
-        primeiro = statistics.median(x["tempo_cliente_ms"] for x in linhas[:BLOCO])
-        ultimo = statistics.median(x["tempo_cliente_ms"] for x in linhas[-BLOCO:])
-        if ultimo > fator * primeiro:
-            raise ColetaAbortada(f"mediana do bloco até o pedido {len(linhas)} = {ultimo:.0f} ms, mais de {fator:g}x a do "
-                                 f"primeiro bloco ({primeiro:.0f} ms): máquina mais lenta (energia, temperatura ou outra carga)")
-# Do rastro do servidor: tudo menos o que repete o que já temos ou não serve à análise.
-IGNORAR_DO_LOG = {"ts_epoch", "evento", "versao_log", "endpoint", "request_id", "carga_id", "entrada.sha256", "erro_msg"}
+def conferir_energia(estado: dict, ordem: int, vigiar: bool) -> None:
+    if vigiar and (estado["energia"] != "AC" or estado["pouca_energia"] != "0"):
+        raise ColetaAbortada(f"energia no pedido {ordem} da corrida: fonte={estado['energia']}, lowpowermode={estado['pouca_energia']} "
+                             "(precisa de AC e 0)")
+
+
+def alarme_latencia(linhas: list[dict], fator: float) -> float | None:
+    """Mediana do último bloco quando ela passa de fator x a do primeiro bloco; None se não passa."""
+    if len(linhas) < 2 * BLOCO or len(linhas) % BLOCO:
+        return None
+    primeiro = statistics.median(x["tempo_cliente_ms"] for x in linhas[:BLOCO])
+    ultimo = statistics.median(x["tempo_cliente_ms"] for x in linhas[-BLOCO:])
+    return ultimo if ultimo > fator * primeiro else None
 
 
 def fotos_reais(conjunto: str, listas: Path) -> list[tuple[str, bytes]]:
@@ -116,6 +132,13 @@ def fotos_publicas(conjunto: str, n: int, seed: int) -> list[tuple[str, bytes]]:
     return fotos
 
 
+def ordem_da_corrida(por_conjunto: dict[str, list[tuple[str, bytes]]], seed: int) -> list[tuple[str, int, str, bytes]]:
+    """(conjunto, ordem no conjunto, sha256, bytes) de todos os conjuntos, embaralhados juntos com a seed."""
+    itens = [(c, i, sha, bruto) for c, fotos in por_conjunto.items() for i, (sha, bruto) in enumerate(fotos, start=1)]
+    random.Random(seed).shuffle(itens)
+    return itens
+
+
 def enviar(cliente: httpx.Client, url: str, bruto: bytes, carga_id: str) -> tuple[int, float, float, str]:
     """Devolve (status HTTP, ms no perf_counter, ms no relógio de parede, x-request-id)."""
     parede, inicio = time.time(), time.perf_counter()
@@ -135,34 +158,43 @@ def rastro_do_servidor(cliente: httpx.Client, url: str, carga_id: str) -> dict[s
     return {linha["request_id"]: linha for linha in resposta.json()["linhas"]}
 
 
-def coletar(url: str, conjunto: str, fotos: list[tuple[str, bytes]], carga_id: str, aquecer: int, timeout: float,
+def coletar(url: str, itens: list[tuple[str, int, str, bytes]], cargas: dict[str, str], aquecer: int, timeout: float,
             vigiar: bool = False, fator: float = 2.0) -> list[dict]:
     linhas = []
     with httpx.Client(timeout=timeout) as cliente:
+        estado = estado_maquina()
+        print(f"  máquina no início: {estado}", flush=True)
+        conferir_energia(estado, 0, vigiar)
         for i in range(aquecer):
             _, bruto = variacoes.fotos_base()[i % 4]
-            status, ms, _, _ = enviar(cliente, url, bruto, f"aquecimento-{carga_id}"[:64])
+            status, ms, _, _ = enviar(cliente, url, bruto, "aquecimento-est")
             print(f"  aquecimento {i + 1}/{aquecer}: HTTP {status}, {ms:.0f} ms (descartado)", flush=True)
         inicio = time.perf_counter()
-        fonte, pouca = estado_energia()
-        print(f"  energia no início: fonte={fonte}, lowpowermode={pouca}", flush=True)
-        if vigiar and (fonte != "AC" or pouca != "0"):
-            raise ColetaAbortada(f"energia antes de começar: fonte={fonte}, lowpowermode={pouca} (precisa de AC e 0)")
-        for ordem, (sha, bruto) in enumerate(fotos, start=1):
-            status, ms, parede_ms, request_id = enviar(cliente, url, bruto, carga_id)
-            if ordem % BLOCO == 0 or ordem == len(fotos):
-                fonte, pouca = estado_energia()  # ~20 ms, fora da medida do pedido
+        for corrida, (conjunto, ordem, sha, bruto) in enumerate(itens, start=1):
+            antes = time.perf_counter() - inicio
+            status, ms, parede_ms, request_id = enviar(cliente, url, bruto, cargas[conjunto])
             linhas.append({
-                "conjunto": conjunto, "ordem": ordem, "sha256": sha, "http_status": status,
-                "tempo_cliente_ms": round(ms, 2), "parede_menos_cliente_ms": round(parede_ms - ms, 2),
-                "request_id": request_id, "carga_id": carga_id, "energia": fonte, "pouca_energia": pouca,
+                "conjunto": conjunto, "ordem": ordem, "ordem_corrida": corrida, "segundos_desde_inicio": round(antes, 1),
+                "sha256": sha, "http_status": status, "tempo_cliente_ms": round(ms, 2),
+                "parede_menos_cliente_ms": round(parede_ms - ms, 2), "request_id": request_id, "carga_id": cargas[conjunto],
+                **estado, "alarme_latencia": 0,
             })
-            if ordem % BLOCO == 0 or ordem == len(fotos):
+            if corrida % BLOCO == 0 or corrida == len(itens):
+                estado = estado_maquina()  # lido entre pedidos, fora da medida
+                for linha in linhas[-BLOCO:]:
+                    linha.update(estado)  # o estado do fim do bloco vale para o bloco
                 mediana = statistics.median(x["tempo_cliente_ms"] for x in linhas[-BLOCO:])
-                print(f"  {ordem}/{len(fotos)} ({time.perf_counter() - inicio:.0f} s; mediana do bloco {mediana:.0f} ms; "
-                      f"energia {fonte}, lowpowermode {pouca})", flush=True)
-                conferir_bloco(linhas, vigiar, fator)
-        servidor = rastro_do_servidor(cliente, url, carga_id)
+                print(f"  {corrida}/{len(itens)} ({time.perf_counter() - inicio:.0f} s; mediana do bloco {mediana:.0f} ms; "
+                      f"{estado['energia']}, lowpowermode {estado['pouca_energia']}, térmico {estado['termico']})", flush=True)
+                conferir_energia(estado, corrida, vigiar)
+                lento = alarme_latencia(linhas, fator)
+                if lento is not None:
+                    for linha in linhas[-BLOCO:]:
+                        linha["alarme_latencia"] = 1
+                    print(f"  ALARME: mediana do bloco {lento:.0f} ms > {fator:g}x a do primeiro bloco (segue; fica registrado)", flush=True)
+        servidor = {}
+        for carga_id in set(cargas.values()):
+            servidor.update(rastro_do_servidor(cliente, url, carga_id))
     sem_rastro = 0
     for linha in linhas:
         do_log = servidor.get(linha["request_id"])
@@ -170,7 +202,7 @@ def coletar(url: str, conjunto: str, fotos: list[tuple[str, bytes]], carga_id: s
             sem_rastro += 1
             continue
         if do_log.get("entrada.sha256") not in (None, linha["sha256"]):
-            sys.exit(f"pedido {linha['ordem']}: sha256 do servidor difere do enviado")
+            sys.exit(f"pedido {linha['ordem_corrida']}: sha256 do servidor difere do enviado")
         linha.update({k: v for k, v in do_log.items() if k not in IGNORAR_DO_LOG})
         if isinstance(do_log.get("latencia_total_s"), (int, float)):
             linha["latencia_servidor_ms"] = round(do_log["latencia_total_s"] * 1000, 2)
@@ -185,42 +217,50 @@ def gravar(arquivo: Path, linhas: list[dict]) -> None:
     with arquivo.open("w", newline="", encoding="utf-8") as saida:
         escritor = csv.DictWriter(saida, fieldnames=colunas)
         escritor.writeheader()
-        escritor.writerows(linhas)
+        escritor.writerows(sorted(linhas, key=lambda x: x["ordem"]))
 
 
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--conjunto", choices=["referencia", "producao"], required=True)
+    parser.add_argument("--conjunto", choices=["ambos", *CONJUNTOS], default="ambos", help="ambos = intercalados numa corrida só")
     parser.add_argument("--fonte", choices=["real", "publico"], default="real")
     parser.add_argument("--url", default="http://localhost:3000")
     parser.add_argument("--n", type=int, default=150, help="só no --fonte publico (no real vale a lista inteira)")
-    parser.add_argument("--seed", type=int, default=2026, help="só no --fonte publico")
+    parser.add_argument("--seed", type=int, default=2026, help="fotos do --fonte publico e ordem da corrida")
     parser.add_argument("--listas", type=Path, default=LISTAS_PADRAO)
-    parser.add_argument("--saida", type=Path, help="CSV de saída (padrão: coletas/<conjunto>.csv no real, saida/publico_<conjunto>.csv no público)")
+    parser.add_argument("--pasta", type=Path, help="onde gravar (padrão: coletas/ no real, saida/ no público)")
+    parser.add_argument("--prefixo", help="prefixo dos CSVs (padrão: vazio no real, publico_ no público)")
     parser.add_argument("--aquecer", type=int, default=0, help="pedidos descartados antes da coleta (fotos de exemplos/)")
     parser.add_argument("--timeout", type=float, default=900)
-    parser.add_argument("--carga-id", help="padrão: est-<conjunto>-<fonte>-<AAAAMMDDTHHMMSS>")
-    parser.add_argument("--vigiar", action="store_true",
-                        help="(macOS) aborta se sair da tomada, se ligar o modo de pouca energia ou se a mediana de um bloco de "
-                             "10 pedidos passar de --fator x a do primeiro bloco")
-    parser.add_argument("--fator", type=float, default=2.0)
+    parser.add_argument("--vigiar", action="store_true", help="(macOS) aborta sem gravar se sair da tomada ou ligar o modo de pouca energia")
+    parser.add_argument("--fator", type=float, default=2.0, help="alarme de latência: bloco com mediana acima de fator x a do primeiro")
     args = parser.parse_args(argv)
 
-    fotos = fotos_reais(args.conjunto, args.listas) if args.fonte == "real" else fotos_publicas(args.conjunto, args.n, args.seed)
-    carga_id = args.carga_id or f"est-{args.conjunto}-{args.fonte}-{datetime.now():%Y%m%dT%H%M%S}"
-    saida = args.saida or (COLETAS_REAIS / f"{args.conjunto}.csv" if args.fonte == "real" else SAIDA_LOCAL / f"publico_{args.conjunto}.csv")
-    print(f"{len(fotos)} pedidos em série para {args.url}/extrair; carga_id = {carga_id}", flush=True)
+    conjuntos = CONJUNTOS if args.conjunto == "ambos" else (args.conjunto,)
+    por_conjunto = {c: fotos_reais(c, args.listas) if args.fonte == "real" else fotos_publicas(c, args.n, args.seed) for c in conjuntos}
+    agora = f"{datetime.now():%Y%m%dT%H%M%S}"
+    cargas = {c: f"est-{c}-{args.fonte}-{agora}" for c in conjuntos}
+    pasta = args.pasta or (COLETAS_REAIS if args.fonte == "real" else SAIDA_LOCAL)
+    prefixo = args.prefixo if args.prefixo is not None else ("" if args.fonte == "real" else "publico_")
+    itens = ordem_da_corrida(por_conjunto, args.seed)
+    print(f"{len(itens)} pedidos em série para {args.url}/extrair ({', '.join(f'{c}: {len(f)}' for c, f in por_conjunto.items())}, "
+          f"intercalados com seed {args.seed}); carga_id = {cargas}", flush=True)
     comeco = datetime.now().astimezone()
     try:
-        linhas = coletar(args.url, args.conjunto, fotos, carga_id, args.aquecer, args.timeout, args.vigiar, args.fator)
+        linhas = coletar(args.url, itens, cargas, args.aquecer, args.timeout, args.vigiar, args.fator)
     except ColetaAbortada as erro:
-        sys.exit(f"ABORTADA: {erro}. Nada foi gravado em {saida}.")
-    gravar(saida, linhas)
-    status = {}
-    for linha in linhas:
-        status[linha["http_status"]] = status.get(linha["http_status"], 0) + 1
-    print(f"início {comeco.isoformat(timespec='seconds')}, fim {datetime.now().astimezone().isoformat(timespec='seconds')}")
-    print(f"status HTTP: {dict(sorted(status.items()))}; gravado em {saida}")
+        sys.exit(f"ABORTADA: {erro}. Nada foi gravado.")
+    for conjunto in conjuntos:
+        arquivo = pasta / f"{prefixo}{conjunto}.csv"
+        gravar(arquivo, [x for x in linhas if x["conjunto"] == conjunto])
+        status = {}
+        for linha in linhas:
+            if linha["conjunto"] == conjunto:
+                status[linha["http_status"]] = status.get(linha["http_status"], 0) + 1
+        print(f"{conjunto}: status HTTP {dict(sorted(status.items()))}; gravado em {arquivo}")
+    alarmes = sum(x["alarme_latencia"] for x in linhas) // BLOCO
+    print(f"início {comeco.isoformat(timespec='seconds')}, fim {datetime.now().astimezone().isoformat(timespec='seconds')}; "
+          f"blocos com alarme de latência: {alarmes}")
 
 
 if __name__ == "__main__":
