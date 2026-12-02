@@ -223,11 +223,14 @@ def gravar_csv(resultado: dict, caminho: Path) -> None:
     campos = ["conjunto", "medida", "n", "min", *(f"p{p}" for p in est.PERCENTIS), "max", "media", "desvio", "iqr",
               "ic95_p95_baixo", "ic95_p95_alto", "ic95_p99_baixo", "ic95_p99_alto"]
     with caminho.open("w", newline="", encoding="utf-8") as saida:
-        escritor = csv.writer(saida)
-        escritor.writerow(campos)
+        escritor = csv.DictWriter(saida, fieldnames=campos)
+        escritor.writeheader()
         for (conjunto, medida), r in resultado["grupos"].items():
-            escritor.writerow([conjunto, medida, r["n"], *(round(r[c], 2) for c in campos[3:13]),
-                               *(round(v, 2) for v in (*r["ic95_p95"], *r["ic95_p99"]))])
+            linha = {"conjunto": conjunto, "medida": medida, "n": r["n"]}
+            linha.update({c: round(r[c], 2) for c in campos[3:] if c in r})
+            linha.update({"ic95_p95_baixo": round(r["ic95_p95"][0], 2), "ic95_p95_alto": round(r["ic95_p95"][1], 2),
+                          "ic95_p99_baixo": round(r["ic95_p99"][0], 2), "ic95_p99_alto": round(r["ic95_p99"][1], 2)})
+            escritor.writerow(linha)
 
 
 def main(argv: list[str] | None = None) -> None:

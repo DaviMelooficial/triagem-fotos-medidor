@@ -141,22 +141,22 @@ def secao_ks(r: dict, papel: str, figura: str) -> list[str]:
 
 def secao_psi(r: dict, papel: str, figura: str) -> list[str]:
     linhas = [[c.replace(".", ","), a, b, _f(p), _f(q), _f(t), _f(tl)] for c, a, b, p, q, t, tl in
-              zip(r["faixas"], r["contagem_ref"], r["contagem_prod"], r["p_ref"], r["p_prod"], r["contribuicao"], r["contribuicao_laplace"])]
-    linhas.append(["**soma**", r["n_ref"], r["n_prod"], "1", "1", f"**{_f(r['psi'])}**", f"**{_f(r['psi_laplace'])}**"])
+              zip(r["faixas"], r["contagem_ref"], r["contagem_prod"], r["p_ref"], r["p_prod"], r["contribuicao"], r["contribuicao_jeffreys"])]
+    linhas.append(["**soma**", r["n_ref"], r["n_prod"], "1", "1", f"**{_f(r['psi'])}**", f"**{_f(r['psi_jeffreys'])}**"])
     return [
         f"## {TITULO[papel]}: `{r['variavel']}` ({TIPO[r['tipo']]} -> PSI)", "",
         f"Faixas = as próprias categorias. p = massa na referência, q = na produção; eps = {r['eps']:g} (massa zero vira eps, como na aula 008).", "",
-        comum.tabela_md(["faixa", "n ref", "n prod", "p (ref)", "q (prod)", "(q - p) ln(q/p)", "idem com Laplace"], linhas), "",
+        comum.tabela_md(["faixa", "n ref", "n prod", "p (ref)", "q (prod)", "(q - p) ln(q/p)", "idem com Jeffreys (+0,5)"], linhas), "",
         comum.tabela_md(["PSI (eps)", "KL(ref || prod)", "KL(prod || ref)", "KL(ref||prod) + KL(prod||ref)", "leitura (0,10 / 0,25)",
                          "PSI esperado sem drift", "ruído 95 %"],
                         [[f"**{_f(r['psi'])}**", _f(r["kl_ref_prod"]), _f(r["kl_prod_ref"]), _f(r["kl_simetrizada"]), r["leitura"],
                           _f(r["psi_esperado_sem_drift"]), _f(r["psi_ruido_95"])]]), "",
         "PSI = soma (q - p) ln(q/p) = soma q ln(q/p) + soma p ln(p/q) = KL(prod||ref) + KL(ref||prod): a divergência de "
         "Kullback-Leibler simetrizada (J de Jeffreys). A coluna da soma das duas KL confere a igualdade.", "",
-        f"**Sensibilidade à suavização.** Com eps = {r['eps']:g} (aula 008) o PSI é {_f(r['psi'])}; com Laplace (+0,5 em cada "
-        f"contagem antes de virar massa) é **{_f(r['psi_laplace'])}** (KL simetrizada com as mesmas massas: "
-        f"{_f(r['kl_simetrizada_laplace'])}). Quando nenhuma faixa está vazia os dois quase coincidem; quando uma faixa tem 0 "
-        "num conjunto, o termo dela vira ~ q ln(q/eps) e cresce sem limite à medida que eps diminui, enquanto o de Laplace fica "
+        f"**Sensibilidade à suavização.** Com eps = {r['eps']:g} (aula 008) o PSI é {_f(r['psi'])}; com Jeffreys (+0,5 em cada "
+        f"contagem antes de virar massa) é **{_f(r['psi_jeffreys'])}** (KL simetrizada com as mesmas massas: "
+        f"{_f(r['kl_simetrizada_jeffreys'])}). Quando nenhuma faixa está vazia os dois quase coincidem; quando uma faixa tem 0 "
+        "num conjunto, o termo dela vira ~ q ln(q/eps) e cresce sem limite à medida que eps diminui, enquanto o de Jeffreys fica "
         "limitado pelo tamanho da amostra. "
         + ("Aqui há faixa vazia: " + ", ".join(f for f, a, b in zip(r["faixas"], r["contagem_ref"], r["contagem_prod"]) if a == 0 or b == 0)
            + "." if any(a == 0 or b == 0 for a, b in zip(r["contagem_ref"], r["contagem_prod"])) else "Aqui nenhuma faixa está vazia."), "",
@@ -176,9 +176,9 @@ def anexo(dados: dict[str, list[dict]], alfa: float) -> list[dict]:
             "estatistica": round(r["D"] if r["teste"] == "ks" else r["psi"], 4),
             "p_valor_ks": f"{r['p_valor']:.3g}" if r["teste"] == "ks" else "",
             "valor_critico_ks": round(r["valor_critico"], 4) if r["teste"] == "ks" else "",
-            "psi_laplace": round(r["psi_laplace"], 4) if r["teste"] == "psi" else "",
+            "psi_jeffreys": round(r["psi_jeffreys"], 4) if r["teste"] == "psi" else "",
             "faixas_vazias": sum(a == 0 or b == 0 for a, b in zip(r["contagem_ref"], r["contagem_prod"])) if r["teste"] == "psi" else "",
-            "leitura": ("rejeita H0" if r["rejeita_h0"] else "não rejeita H0") if r["teste"] == "ks" else est.leitura_psi(r["psi_laplace"]),
+            "leitura": ("rejeita H0" if r["rejeita_h0"] else "não rejeita H0") if r["teste"] == "ks" else est.leitura_psi(r["psi_jeffreys"]),
         })
     return linhas
 
@@ -216,11 +216,11 @@ def main(argv: list[str] | None = None) -> None:
             escritor.writerows(linhas)
         texto += ["## Anexo: todas as variáveis do log, com o teste que a regra indica", "",
                   "Sem correção de multiplicidade: com muitas variáveis a 5 %, algum p < 0,05 aparece por acaso. A leitura do PSI usa "
-                  "o de Laplace: com faixa vazia o PSI com eps = 1e-6 é dominado pelo eps (ver a coluna de faixas vazias).", "",
-                  comum.tabela_md(["variável", "tipo", "teste", "n ref", "n prod", "D ou PSI (eps)", "PSI (Laplace)", "faixas vazias",
+                  "o de Jeffreys: com faixa vazia o PSI com eps = 1e-6 é dominado pelo eps (ver a coluna de faixas vazias).", "",
+                  comum.tabela_md(["variável", "tipo", "teste", "n ref", "n prod", "D ou PSI (eps)", "PSI (Jeffreys)", "faixas vazias",
                                    "p (KS)", "crítico (KS)", "leitura"],
                                   [[x["variavel"], TIPO[x["tipo"]], x["teste"].upper(), x["n_ref"], x["n_prod"], _f(x["estatistica"]),
-                                    _f(x["psi_laplace"]) if x["teste"] == "psi" else "", x["faixas_vazias"],
+                                    _f(x["psi_jeffreys"]) if x["teste"] == "psi" else "", x["faixas_vazias"],
                                     _g(float(x["p_valor_ks"])) if x["p_valor_ks"] else "", _f(x["valor_critico_ks"]) if x["teste"] == "ks" else "",
                                     x["leitura"]] for x in linhas]), ""]
     conteudo = "\n".join(texto)

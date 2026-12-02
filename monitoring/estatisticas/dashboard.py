@@ -27,6 +27,14 @@ CORES_ALERTA = {"ALERTA": "#c62828", "INVESTIGAR": "#ef6c00", "TRANQUILO": "#2e7
 MIN_AMOSTRAS = 8  # como nas aulas 003 e 008: com menos que isso o alerta é INCONCLUSIVO
 
 
+def desenhar(figura) -> None:
+    """Mostra a figura e a fecha: o Streamlit reroda o script a cada clique e o pyplot acumularia figuras abertas."""
+    st.pyplot(figura)
+    import matplotlib.pyplot as plt
+
+    plt.close(figura)
+
+
 def cartao(estado: str, texto: str) -> None:
     st.markdown(
         f"<div style='padding:0.8rem 1rem;border-radius:8px;background:{CORES_ALERTA[estado]};color:white'>"
@@ -71,12 +79,12 @@ def secao_latencia(dados: dict[str, list[dict]]) -> None:
                    f"({100 * total['fracao_acima_do_limite']:.1f} % dos pedidos acima do limite)".replace(",", "."))
     col1, col2 = st.columns(2)
     with col1:
-        st.pyplot(relatorio_latencia.figura_latencia(dados, "boxplot", [float(limite)], (medida,)))
+        desenhar(relatorio_latencia.figura_latencia(dados, "boxplot", [float(limite)], (medida,)))
     with col2:
-        st.pyplot(relatorio_latencia.figura_latencia(dados, "violino", [float(limite)], (medida,)))
+        desenhar(relatorio_latencia.figura_latencia(dados, "violino", [float(limite)], (medida,)))
     if relatorio_latencia.por_ordem(dados):
         st.subheader("Ao longo da corrida")
-        st.pyplot(relatorio_latencia.figura_ordem(dados))
+        desenhar(relatorio_latencia.figura_ordem(dados))
         st.caption("Referência e produção foram intercaladas numa corrida só: os dois conjuntos sofrem o mesmo aquecimento "
                    "da máquina. Uma mediana móvel que sobe indica que o servidor fica mais lento sob carga contínua.")
 
@@ -92,7 +100,7 @@ def mostrar_ks(dados: dict[str, list[dict]], r: dict) -> None:
     c2.metric("p-valor", f"{r['p_valor']:.3g}")
     c3.metric(f"valor crítico (alfa = {r['alfa']:g})", f"{r['valor_critico']:.4f}")
     c4.metric("rejeita H0?", "sim" if r["rejeita_h0"] else "não")
-    st.pyplot(relatorio_drift.figura_ks(dados, r))
+    desenhar(relatorio_drift.figura_ks(dados, r))
     st.caption(f"D = max |F_ref(x) - F_prod(x)|, atingido em x = {r['x_do_D']:.2f} "
                f"(F_ref = {r['F_ref_no_x']:.3f}, F_prod = {r['F_prod_no_x']:.3f}).")
 
@@ -101,22 +109,25 @@ def mostrar_psi(r: dict) -> None:
     if min(r["n_ref"], r["n_prod"]) < MIN_AMOSTRAS:
         cartao("INCONCLUSIVO", f"menos de {MIN_AMOSTRAS} amostras em algum conjunto")
     else:
-        estado = "TRANQUILO" if r["psi"] < est.PSI_ESTAVEL else "INVESTIGAR" if r["psi"] < est.PSI_FORTE else "ALERTA"
-        cartao(estado, f"PSI = {r['psi']:.4f}: {r['leitura']} (cortes {est.PSI_ESTAVEL:.2f} / {est.PSI_FORTE:.2f})")
+        # Mesmo critério do anexo: o alerta usa o PSI com Jeffreys, que não explode quando uma faixa fica vazia.
+        psi = r["psi_jeffreys"]
+        estado = "TRANQUILO" if psi < est.PSI_ESTAVEL else "INVESTIGAR" if psi < est.PSI_FORTE else "ALERTA"
+        cartao(estado, f"PSI com Jeffreys = {psi:.4f}: {est.leitura_psi(psi)} (cortes {est.PSI_ESTAVEL:.2f} / {est.PSI_FORTE:.2f}; "
+                       f"com eps da aula: {r['psi']:.4f})")
     c1, c2, c3, c4 = st.columns(4)
     c1.metric("PSI", f"{r['psi']:.4f}")
     c2.metric("KL(ref || prod)", f"{r['kl_ref_prod']:.4f}")
     c3.metric("KL(prod || ref)", f"{r['kl_prod_ref']:.4f}")
-    c4.metric("PSI com Laplace (+0,5)", f"{r['psi_laplace']:.4f}")
+    c4.metric("PSI com Jeffreys (+0,5)", f"{r['psi_jeffreys']:.4f}")
     st.dataframe([
         {"faixa": f, "n ref": a, "n prod": b, "p (ref)": round(p, 4), "q (prod)": round(q, 4), "(q - p) ln(q/p)": round(t, 4),
-         "idem com Laplace": round(tl, 4)}
+         "idem com Jeffreys (+0,5)": round(tl, 4)}
         for f, a, b, p, q, t, tl in zip(r["faixas"], r["contagem_ref"], r["contagem_prod"], r["p_ref"], r["p_prod"], r["contribuicao"],
-                                        r["contribuicao_laplace"])
+                                        r["contribuicao_jeffreys"])
     ], hide_index=True)
-    st.pyplot(relatorio_drift.figura_psi(r))
+    desenhar(relatorio_drift.figura_psi(r))
     st.caption(f"PSI = KL(ref||prod) + KL(prod||ref) = {r['kl_ref_prod']:.4f} + {r['kl_prod_ref']:.4f} = "
-               f"{r['kl_simetrizada']:.4f} (eps = {r['eps']:g}). Com Laplace (+0,5 por contagem) o PSI é {r['psi_laplace']:.4f}: "
+               f"{r['kl_simetrizada']:.4f} (eps = {r['eps']:g}). Com Jeffreys (+0,5 por contagem) o PSI é {r['psi_jeffreys']:.4f}: "
                "difere muito do eps quando alguma faixa está vazia. PSI esperado sem drift: "
                f"{r['psi_esperado_sem_drift']:.4f}; ruído de amostragem (95 %): {r['psi_ruido_95']:.4f}.")
 

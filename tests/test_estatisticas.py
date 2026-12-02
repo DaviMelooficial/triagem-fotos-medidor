@@ -307,11 +307,25 @@ def test_vigia_aborta_por_energia_e_so_alarma_por_latencia():
         coletar.conferir_energia({**ok, **mudanca}, 10, vigiar=False)
 
 
-def test_psi_laplace_conta_a_mao_e_limita_faixa_vazia():
+def test_psi_jeffreys_conta_a_mao_e_limita_faixa_vazia():
     r = est.comparar(["1"] * 10 + ["0.67"] * 10, ["1"] * 10 + ["0.67"] * 5 + ["0.33"] * 5)
-    # faixas 0.33, 0.67, 1: ref (0, 10, 10), prod (5, 5, 10); Laplace soma 0,5 em cada contagem
+    # faixas 0.33, 0.67, 1: ref (0, 10, 10), prod (5, 5, 10); Jeffreys soma 0,5 em cada contagem
     p = np.array([0.5, 10.5, 10.5]) / 21.5
     q = np.array([5.5, 5.5, 10.5]) / 21.5
-    assert r["psi_laplace"] == pytest.approx(float(((q - p) * np.log(q / p)).sum()))
-    assert r["psi_laplace"] == pytest.approx(r["kl_simetrizada_laplace"])
-    assert r["psi"] > 3 * r["psi_laplace"]  # com eps = 1e-6 a faixa vazia domina
+    assert r["psi_jeffreys"] == pytest.approx(float(((q - p) * np.log(q / p)).sum()))
+    assert r["psi_jeffreys"] == pytest.approx(r["kl_simetrizada_jeffreys"])
+    assert r["psi"] > 3 * r["psi_jeffreys"]  # com eps = 1e-6 a faixa vazia domina
+
+
+def test_resumo_csv_tem_uma_coluna_por_campo_e_iqr_certo(tmp_path):
+    _coletas_sinteticas(tmp_path)
+    relatorio_latencia.main(["--entrada", str(tmp_path), "--saida", str(tmp_path / "out")])
+    with (tmp_path / "out" / "latencia_resumo.csv").open() as entrada:
+        linhas = list(csv.reader(entrada))
+    cabecalho = linhas[0]
+    assert all(len(linha) == len(cabecalho) for linha in linhas)
+    for linha in map(dict, (zip(cabecalho, x) for x in linhas[1:])):
+        assert all(v != "" for v in linha.values())
+        assert float(linha["iqr"]) == pytest.approx(float(linha["p75"]) - float(linha["p25"]), abs=0.02)
+        assert float(linha["ic95_p95_baixo"]) <= float(linha["p95"]) <= float(linha["ic95_p95_alto"])
+

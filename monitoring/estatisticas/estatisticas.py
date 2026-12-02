@@ -18,13 +18,14 @@ a divergência de Kullback-Leibler simetrizada (divergência J de Jeffreys). A i
 quaisquer massas positivas, inclusive depois da suavização. Faixa vazia daria ln(0): como na aula 008, cada massa vira
 max(massa, eps) com eps = 1e-6 antes da conta (sem renormalizar). Com faixa vazia num lado, o termo dela vale
 ~ q ln(q / 1e-6), ou seja, o PSI passa a depender do eps escolhido. Por isso também calculamos o PSI com suavização de
-Laplace: soma-se 0,5 a cada CONTAGEM antes de dividir (massa = (c + 0,5) / (n + 0,5 k)), o que equivale a supor meia
-observação em toda faixa; o termo da faixa vazia fica limitado pelo tamanho da amostra, não por um eps arbitrário.
+Jeffreys (o estimador de Krichevsky e Trofimov, 1981; Laplace seria +1): soma-se 0,5 a cada CONTAGEM antes de
+dividir (massa = (c + 0,5) / (n + 0,5 k)), o que equivale a supor meia observação em toda faixa; o termo da faixa vazia fica limitado pelo tamanho da amostra, não por um eps arbitrário.
 """
 
 from __future__ import annotations
 
 import math
+import re
 from collections.abc import Iterable, Sequence
 
 import numpy as np
@@ -32,9 +33,8 @@ from scipy import stats
 
 PERCENTIS = (25, 50, 75, 90, 95, 99)
 EPS_PSI = 1e-6  # o mesmo da aula 008 (psi.py: EPS_DEFAULT)
-LAPLACE = 0.5  # alternativa: +0,5 em cada contagem antes de virar massa (suavização de Laplace/Jeffreys)
+JEFFREYS = 0.5  # alternativa: +0,5 em cada contagem (estimador de Jeffreys / Krichevsky-Trofimov; Laplace seria +1)
 PSI_ESTAVEL, PSI_FORTE = 0.10, 0.25  # cortes clássicos de scorecard (Siddiqi 2006; Yurdakul 2018)
-PSI_FORTE_AULA = 0.50  # corte calibrado no painel da aula 008 (alert_psi.py)
 D_ALERTA_AULA = 0.10  # regra didática da aula 003 (alert_rule.py): alerta se D >= 0,10
 MAX_CATEGORIAS_REAIS = 10  # real com até 10 valores distintos é uma grade discreta (ex.: confiança 1/3, 2/3, 1)
 RANGE_INTEIRO_CONTINUO = 100  # inteiro com amplitude > 100 conta como contínuo (regra do enunciado)
@@ -99,7 +99,7 @@ def _numericos(valores: Iterable) -> list[float] | None:
         if isinstance(v, bool):
             return None
         if isinstance(v, str):
-            if v.strip().lower() in ("true", "false"):
+            if v.strip().lower() in ("true", "false") or _texto_e_codigo(v):
                 return None
             try:
                 v = float(v)
@@ -168,22 +168,38 @@ def ks_duas_amostras(ref: Sequence[float], prod: Sequence[float], alfa: float = 
 
 # ---------- PSI e KL ----------
 
-def _rotulo(valor) -> str:
-    """Categoria estável: 1, 1.0 e "1.0" viram "1"; 0.33 e 0.333 continuam diferentes."""
+CODIGO_COM_ZERO = re.compile(r"^[+-]?0\d")  # "03", "003": código de texto, não o número 3
+
+
+def _texto_e_codigo(valor) -> bool:
+    return isinstance(valor, str) and bool(CODIGO_COM_ZERO.match(valor.strip()))
+
+
+def _rotulo(valor, como_texto: bool = False) -> str:
+    """Categoria estável: 1, 1.0 e "1.0" viram "1"; 0.33 e 0.333 continuam diferentes.
+
+    Com como_texto (variável que tem algum código como "03"), o texto fica como veio: "03", "003" e "3" são
+    categorias diferentes (são funções diferentes do medidor, não o mesmo número).
+    """
+    if isinstance(valor, bool):
+        return str(int(valor))
     if isinstance(valor, str):
+        if como_texto:
+            return valor
         try:
             valor = float(valor)
         except ValueError:
             return valor
-    if isinstance(valor, bool):
-        return str(int(valor))
     return f"{float(valor):g}"
 
 
 def massas_por_categoria(ref: Iterable, prod: Iterable) -> dict:
     """Contagens e massas nas categorias que aparecem em qualquer um dos dois conjuntos (ordenadas)."""
-    r = [_rotulo(v) for v in ref if v is not None and v != ""]
-    p = [_rotulo(v) for v in prod if v is not None and v != ""]
+    ref = [v for v in ref if v is not None and v != ""]
+    prod = [v for v in prod if v is not None and v != ""]
+    como_texto = any(_texto_e_codigo(v) for v in ref + prod)
+    r = [_rotulo(v, como_texto) for v in ref]
+    p = [_rotulo(v, como_texto) for v in prod]
 
     def chave(c):
         try:
@@ -196,25 +212,6 @@ def massas_por_categoria(ref: Iterable, prod: Iterable) -> dict:
     conta_prod = np.array([p.count(c) for c in categorias], dtype=float)
     return {
         "faixas": categorias,
-        "contagem_ref": conta_ref.astype(int).tolist(),
-        "contagem_prod": conta_prod.astype(int).tolist(),
-        "p_ref": (conta_ref / conta_ref.sum()).tolist(),
-        "p_prod": (conta_prod / conta_prod.sum()).tolist(),
-    }
-
-
-def massas_por_quantis(ref: Sequence[float], prod: Sequence[float], n_faixas: int = 10) -> dict:
-    """Faixas pelos quantis da referência (aula 008), abertas nas pontas para caber qualquer valor da produção."""
-    a = np.asarray(ref, dtype=float)
-    b = np.asarray(prod, dtype=float)
-    internos = np.unique(np.quantile(a, np.linspace(0, 1, n_faixas + 1)[1:-1]))
-    limites = [-math.inf, *internos.tolist(), math.inf]
-    conta_ref = np.histogram(a, bins=limites)[0].astype(float)
-    conta_prod = np.histogram(b, bins=limites)[0].astype(float)
-    faixas = [f"[{lo:.4g}, {hi:.4g})" for lo, hi in zip(limites[:-1], limites[1:])]
-    return {
-        "faixas": faixas,
-        "limites": limites,
         "contagem_ref": conta_ref.astype(int).tolist(),
         "contagem_prod": conta_prod.astype(int).tolist(),
         "p_ref": (conta_ref / conta_ref.sum()).tolist(),
@@ -249,16 +246,16 @@ def psi_detalhado(massas: dict, eps: float = EPS_PSI) -> dict:
     termos = (b - a) * np.log(b / a)
     kl_ref_prod, kl_prod_ref = kl(massas["p_ref"], massas["p_prod"], eps), kl(massas["p_prod"], massas["p_ref"], eps)
     valor = float(termos.sum())
-    laplace = None
+    jeffreys = None
     if "contagem_ref" in massas:
-        cr = np.asarray(massas["contagem_ref"], dtype=float) + LAPLACE
-        cp = np.asarray(massas["contagem_prod"], dtype=float) + LAPLACE
+        cr = np.asarray(massas["contagem_ref"], dtype=float) + JEFFREYS
+        cp = np.asarray(massas["contagem_prod"], dtype=float) + JEFFREYS
         pr, pp = cr / cr.sum(), cp / cp.sum()
-        laplace = {"psi_laplace": float(((pp - pr) * np.log(pp / pr)).sum()),
-                   "kl_simetrizada_laplace": float((pr * np.log(pr / pp)).sum() + (pp * np.log(pp / pr)).sum()),
-                   "contribuicao_laplace": ((pp - pr) * np.log(pp / pr)).tolist()}
+        jeffreys = {"psi_jeffreys": float(((pp - pr) * np.log(pp / pr)).sum()),
+                   "kl_simetrizada_jeffreys": float((pr * np.log(pr / pp)).sum() + (pp * np.log(pp / pr)).sum()),
+                   "contribuicao_jeffreys": ((pp - pr) * np.log(pp / pr)).tolist()}
     return {
-        **(laplace or {}),
+        **(jeffreys or {}),
         **massas,
         "eps": eps,
         "contribuicao": termos.tolist(),
