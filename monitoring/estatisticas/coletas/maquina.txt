@@ -1,0 +1,19 @@
+Máquina e condições da coleta real (referencia.csv e producao.csv)
+
+máquina      MacBook Air (Mac17,3), Apple M5: CPU 10 núcleos (4 de desempenho + 6 de eficiência), GPU 10 núcleos (Metal 4),
+             24 GB de memória unificada; sem ventoinha (resfriamento passivo)
+sistema      macOS 26.5.1
+modelo       Ollama 0.32.7, qwen3-vl:4b (digest 1343d82ebee3 4.4B Q4_K_M), 100 % na GPU, contexto 4096
+serviço      BentoML, BACKEND=ollama, N_RESPOSTAS=3 (padrão), 1 worker, cliente e servidor na mesma máquina (localhost)
+software     Python 3.12.14; bentoml 1.4.39; numpy 2.5.3; scipy 1.18.1; matplotlib 3.11.2; pillow 11.3.0; streamlit 1.68.0; httpx 0.28.1
+coleta       2026-12-02, 14:35:30 a 15:44:22 (-03:00), 300 pedidos em série (150 referência + 150 produção intercalados,
+             seed 2026), depois de 2 pedidos de aquecimento descartados (9.944 ms e 7.649 ms)
+energia      início: AC Power, bateria 97 % carregando, lowpowermode 0, pmset -g therm sem aviso;
+             a cada 10 pedidos: AC, lowpowermode 0, sem aviso térmico (colunas energia, pouca_energia, termico);
+             fim: AC Power, lowpowermode 0
+             (o pmset não dá temperatura sem sudo; "sem aviso" não descarta redução de frequência por calor)
+rodadas      duas coletas anteriores no mesmo dia foram descartadas e não entram em nenhum número:
+descartadas  (1) 13:36, bateria com modo de pouca energia: ~22 s por foto nos 10 primeiros pedidos;
+             (2) 13:45, começou na tomada: 6,1 s por foto nos 30 primeiros pedidos, ~13 s a partir do minuto 4 (o mesmo
+             patamar da coleta válida) e 22-34 s a partir das 14:00; às 14:25 a máquina estava na bateria com o modo de
+             pouca energia ligado; sem registro de energia por pedido nessa rodada; interrompida às 14:26
