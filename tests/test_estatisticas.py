@@ -1,0 +1,280 @@
+"""Testes da AV2 (monitoring/estatisticas/): contas, regra contínua/discreta, montagem anônima, relatórios,
+coleta pelo caminho público (contra o serviço no modo simulado) e o dashboard. Nenhum precisa do Ollama."""
+
+import csv
+import io
+import math
+import random
+import sys
+from pathlib import Path
+
+import numpy as np
+import pytest
+from PIL import Image
+from scipy import stats
+
+PASTA = Path(__file__).resolve().parent.parent / "monitoring" / "estatisticas"
+sys.path.insert(0, str(PASTA))
+
+import coletar  # noqa: E402
+import comum  # noqa: E402
+import estatisticas as est  # noqa: E402
+import montar_conjuntos  # noqa: E402
+import relatorio_drift  # noqa: E402
+import relatorio_latencia  # noqa: E402
+
+
+# ---------- percentis e SLA ----------
+
+def test_percentis_tipo_7_conferidos_a_mao():
+    x = [10, 20, 30, 40, 50, 60, 70, 80, 90, 100]
+    r = est.resumo_nao_parametrico(x)
+    # tipo 7: posição h = (n - 1) q + 1; p90 -> h = 9,1 -> 90 + 0,1 x (100 - 90) = 91
+    assert r["p90"] == pytest.approx(91)
+    assert r["p50"] == pytest.approx(55)
+    assert r["p95"] == pytest.approx(95.5)
+    assert r["p99"] == pytest.approx(99.1)
+    assert r["iqr"] == pytest.approx(r["p75"] - r["p25"]) == pytest.approx(45)
+    assert (r["n"], r["min"], r["max"]) == (10, 10, 100)
+    assert r["desvio"] == pytest.approx(np.std(x, ddof=1))
+
+
+def test_ic_bootstrap_reproduzivel_e_contem_o_p95():
+    rng = np.random.default_rng(1)
+    x = rng.lognormal(3, 0.3, size=150)
+    ic = est.ic_bootstrap_percentil(x, 95, n_reamostras=2000, seed=7)
+    assert ic == est.ic_bootstrap_percentil(x, 95, n_reamostras=2000, seed=7)
+    assert ic[0] <= np.quantile(x, 0.95) <= ic[1]
+    # o p99 com n = 150 se apoia em ~1,5 observação: o IC dele é mais largo que o do p95
+    ic99 = est.ic_bootstrap_percentil(x, 99, n_reamostras=2000, seed=7)
+    assert ic99[1] - ic99[0] > ic[1] - ic[0]
+    assert est.observacoes_acima(150, 99) == pytest.approx(1.5)
+
+
+def test_sla_p95():
+    x = list(range(1, 101))  # p95 = 95,05
+    assert est.avaliar_sla(x, 96)["cumpre"] is True
+    r = est.avaliar_sla(x, 95)
+    assert r["cumpre"] is False and r["fracao_acima_do_limite"] == pytest.approx(0.06)
+
+
+# ---------- KS ----------
+
+@pytest.mark.parametrize("seed", [0, 1, 2])
+def test_ks_igual_ao_scipy(seed):
+    rng = np.random.default_rng(seed)
+    a = rng.normal(120, 20, 150).round(1)  # arredondar cria empates, como na luminância real
+    b = rng.normal(128, 25, 140).round(1)
+    r = est.ks_duas_amostras(a, b)
+    ref = stats.ks_2samp(a, b)
+    assert r["D"] == pytest.approx(ref.statistic)
+    assert r["p_valor"] == pytest.approx(ref.pvalue)
+    assert abs(r["F_ref_no_x"] - r["F_prod_no_x"]) == pytest.approx(r["D"])
+    assert r["F_ref_no_x"] == pytest.approx(np.mean(a <= r["x_do_D"]))
+
+
+def test_valor_critico_ks():
+    # c(0,05) = sqrt(-ln(0,025)/2) = 1,3581; n = m = 150 -> 1,3581 x sqrt(2/150)
+    assert est.valor_critico_ks(150, 150) == pytest.approx(1.35810 * math.sqrt(2 / 150), rel=1e-4)
+
+
+# ---------- PSI e KL ----------
+
+def test_psi_conta_a_mao():
+    p, q = [0.5, 0.3, 0.2], [0.3, 0.3, 0.4]
+    esperado = (0.3 - 0.5) * math.log(0.3 / 0.5) + 0 + (0.4 - 0.2) * math.log(0.4 / 0.2)
+    assert est.psi(p, q) == pytest.approx(esperado) == pytest.approx(0.24079, abs=1e-5)
+
+
+@pytest.mark.parametrize("p,q", [([0.5, 0.3, 0.2], [0.3, 0.3, 0.4]), ([0.0, 0.4, 0.6], [0.2, 0.5, 0.3]), ([1.0, 0.0], [0.5, 0.5])])
+def test_psi_igual_kl_simetrizada(p, q):
+    """PSI = KL(p||q) + KL(q||p), inclusive com faixa vazia (eps)."""
+    assert est.psi(p, q) == pytest.approx(est.kl(p, q) + est.kl(q, p))
+    d = est.psi_detalhado({"faixas": list(range(len(p))), "p_ref": p, "p_prod": q})
+    assert d["psi"] == pytest.approx(d["kl_simetrizada"]) == pytest.approx(sum(d["contribuicao"]))
+
+
+def test_psi_por_categoria_da_confianca():
+    ref = ["1.0"] * 80 + ["0.67"] * 15 + ["0.33"] * 5
+    prod = [1.0] * 60 + [0.67] * 25 + [0.33] * 15
+    r = est.comparar(ref, prod)
+    assert (r["tipo"], r["teste"]) == ("discreta", "psi")
+    assert r["faixas"] == ["0.33", "0.67", "1"]
+    assert r["contagem_ref"] == [5, 15, 80] and r["contagem_prod"] == [15, 25, 60]
+    p, q = [0.05, 0.15, 0.80], [0.15, 0.25, 0.60]
+    assert r["psi"] == pytest.approx(sum((b - a) * math.log(b / a) for a, b in zip(p, q)))
+    assert r["psi_esperado_sem_drift"] == pytest.approx(2 * (1 / 100 + 1 / 100))
+
+
+def test_psi_identico_e_zero():
+    assert est.psi([0.2, 0.8], [0.2, 0.8]) == 0
+
+
+# ---------- regra contínua x discreta ----------
+
+@pytest.mark.parametrize("valores,tipo", [
+    ([round(x, 3) for x in np.random.default_rng(0).uniform(0, 255, 150)], "continua"),  # luminância média
+    ([0.33, 0.67, 1.0] * 50, "discreta"),  # confiança de 3 votos
+    (["0.33", "0.67", "1.0"], "discreta"),  # como vem do CSV
+    (list(range(0, 300, 3)), "continua"),  # inteiro com amplitude > 100
+    ([1, 2, 3, 4, 5, 101], "discreta"),  # inteiro com amplitude = 100: não passa de 100
+    ([0, 1, 2, 3], "discreta"),
+    ([True, False, True], "discreta"),
+    (["True", "False"], "discreta"),
+    (["kWh", "03"], "discreta"),
+    ([0.1 * i for i in range(30)], "continua"),
+])
+def test_regra_continua_discreta(valores, tipo):
+    assert est.tipo_variavel(valores) == tipo
+    assert est.teste_indicado(tipo) == ("ks" if tipo == "continua" else "psi")
+
+
+# ---------- montagem anônima ----------
+
+def _jpeg(cor: int, tamanho=(36, 48)) -> bytes:
+    buffer = io.BytesIO()
+    Image.new("RGB", tamanho, (cor, cor, cor)).save(buffer, format="JPEG")
+    return buffer.getvalue()
+
+
+def test_montagem_nao_vaza_nome_nem_leitura(tmp_path):
+    base = tmp_path / "base"
+    rotulos = []
+    for lote, n in (("200526", 6), ("030726", 8)):
+        pasta = base / f"LOTE_X_{lote}_0001"
+        pasta.mkdir(parents=True)
+        for i in range(n):
+            nome = f"CLIENTE_SECRETO_{lote}_{i:04d}.jpg"
+            (pasta / nome).write_bytes(_jpeg(20 * i + (1 if lote == "030726" else 0)))
+            rotulos.append({"nome_arquivo": nome, "lote": lote, "cena": "digital" if i % 2 == 0 else "sem_display",
+                            "legivel": "1", "leitura": f"98765{i}", "motivo": ""})
+    (base / "LOTE_X_030726_0001" / "CLIENTE_SECRETO_030726_quebrada.jpg").write_bytes(b"\xff\xd8 nao e jpeg")
+    csv_rotulos = tmp_path / "rotulos.csv"
+    with csv_rotulos.open("w", newline="") as saida:
+        escritor = csv.DictWriter(saida, fieldnames=list(rotulos[0]))
+        escritor.writeheader()
+        escritor.writerows(rotulos)
+    listas, manifesto = tmp_path / "listas", tmp_path / "manifesto.csv"
+    montar_conjuntos.main(["--base", str(base), "--rotulos", str(csv_rotulos), "--n", "3", "--lotes-referencia", "200526",
+                           "--lote-producao", "030726", "--listas", str(listas), "--manifesto", str(manifesto)])
+    texto = manifesto.read_text()
+    assert "CLIENTE" not in texto and "SECRETO" not in texto and "98765" not in texto and "LOTE_X" not in texto
+    linhas = list(csv.DictReader(io.StringIO(texto)))
+    assert [x["conjunto"] for x in linhas].count("referencia") == 3
+    assert [x["conjunto"] for x in linhas].count("producao") == 3
+    assert {x["categoria_rotulo"] for x in linhas if x["conjunto"] == "referencia"} == {"digital_legivel"}
+    assert {x["categoria_rotulo"] for x in linhas if x["conjunto"] == "producao"} == {""}
+    assert {(x["largura"], x["altura"]) for x in linhas} == {("36", "48")}
+    # a referência só tem fotos com cena digital (i par) do lote de maio; a produção não repete foto da referência
+    ref = list(csv.DictReader((listas / "referencia.csv").open()))
+    prod = list(csv.DictReader((listas / "producao.csv").open()))
+    assert all("_200526_" in Path(x["caminho"]).name and int(Path(x["caminho"]).stem[-4:]) % 2 == 0 for x in ref)
+    assert all("_030726_" in Path(x["caminho"]).name and "quebrada" not in x["caminho"] for x in prod)
+    assert not {x["sha256"] for x in ref} & {x["sha256"] for x in prod}
+
+
+# ---------- relatórios sobre CSVs sintéticos ----------
+
+def _coletas_sinteticas(pasta: Path, prefixo: str = "") -> None:
+    rng = random.Random(3)
+    for conjunto, deslocamento, confs in (("referencia", 0, ["1.0"] * 8 + ["0.67"] * 2), ("producao", 15, ["1.0"] * 5 + ["0.67"] * 3 + ["0.33"] * 2)):
+        linhas = []
+        for i in range(1, 121):
+            ms = rng.lognormvariate(math.log(9000), 0.15)
+            linhas.append({
+                "conjunto": conjunto, "ordem": i, "sha256": f"{i:064x}", "http_status": 200 if i != 120 else 0,
+                "tempo_cliente_ms": round(ms, 2), "parede_menos_cliente_ms": 0, "request_id": f"r{i}", "carga_id": "teste",
+                "latencia_servidor_ms": round(ms - 4, 2), "backend": "simulado", "entrada.media_l": round(rng.gauss(110 + deslocamento, 20), 3),
+                "entrada.largura": 360, "saida.confianca_geral": rng.choice(confs), "saida.funcao": rng.choice(["03", "103"]),
+            })
+        with (pasta / f"{prefixo}{conjunto}.csv").open("w", newline="") as saida:
+            escritor = csv.DictWriter(saida, fieldnames=list(linhas[0]))
+            escritor.writeheader()
+            escritor.writerows(linhas)
+
+
+def test_relatorio_latencia_gera_arquivos(tmp_path):
+    _coletas_sinteticas(tmp_path, "x_")
+    relatorio_latencia.main(["--entrada", str(tmp_path), "--prefixo", "x_", "--saida", str(tmp_path / "out"), "--sla-ms", "400", "--sla-ms", "20000"])
+    texto = (tmp_path / "out" / "latencia.md").read_text()
+    assert "1 fora do HTTP 200" in texto  # o pedido sem resposta não entra nos percentis
+    with (tmp_path / "out" / "latencia_resumo.csv").open() as entrada:
+        resumo = {(x["conjunto"], x["medida"]): x for x in csv.DictReader(entrada)}
+    dados = comum.ler_coletas(tmp_path, "x_")
+    esperado = np.quantile(comum.numeros(dados["referencia"], "tempo_cliente_ms"), 0.95)
+    assert float(resumo[("referencia", "cliente")]["p95"]) == pytest.approx(esperado, abs=0.01)
+    assert resumo[("total", "cliente")]["n"] == "238"
+    for nome in ("latencia_boxplot.svg", "latencia_violino.svg"):
+        assert (tmp_path / "out" / nome).read_text().lstrip().startswith("<?xml")
+
+
+def test_relatorio_drift_ks_na_entrada_e_psi_na_saida(tmp_path):
+    _coletas_sinteticas(tmp_path)
+    relatorio_drift.main(["--entrada", str(tmp_path), "--saida", str(tmp_path / "out")])
+    texto = (tmp_path / "out" / "drift.md").read_text()
+    assert "`entrada.media_l` (contínua -> KS)" in texto
+    assert "`saida.confianca_geral` (discreta -> PSI)" in texto
+    dados = comum.ler_coletas(tmp_path)
+    r = relatorio_drift.analisar(dados, "saida.confianca_geral")
+    assert r["psi"] == pytest.approx(r["kl_ref_prod"] + r["kl_prod_ref"])
+    with (tmp_path / "out" / "drift_anexo.csv").open() as entrada:
+        anexo = {x["variavel"]: x for x in csv.DictReader(entrada)}
+    assert anexo["entrada.largura"]["teste"] == "psi"  # constante 360: discreta
+    assert anexo["saida.funcao"]["teste"] == "psi"
+    assert (tmp_path / "out" / "drift_entrada.svg").is_file() and (tmp_path / "out" / "drift_saida.svg").is_file()
+
+
+# ---------- coleta pelo caminho público (serviço no modo simulado) ----------
+
+def test_fotos_publicas_validas_e_reproduziveis():
+    a = coletar.fotos_publicas("producao", 12, seed=5)
+    assert [s for s, _ in a] == [s for s, _ in coletar.fotos_publicas("producao", 12, seed=5)]
+    assert {s for s, _ in a}.isdisjoint({s for s, _ in coletar.fotos_publicas("referencia", 12, seed=5)})
+    for _, bruto in a:
+        with Image.open(io.BytesIO(bruto)) as foto:
+            foto.load()
+            assert foto.format == "JPEG"
+
+
+def test_coleta_publica_junta_rastro_do_servidor(servico_simulado, tmp_path):
+    base, _ = servico_simulado
+    saida = tmp_path / "publico_producao.csv"
+    coletar.main(["--conjunto", "producao", "--fonte", "publico", "--n", "4", "--url", base, "--saida", str(saida)])
+    linhas = list(csv.DictReader(saida.open()))
+    assert len(linhas) == 4
+    assert all(x["http_status"] == "200" and x["status"] == "ok" and x["backend"] == "simulado" for x in linhas)
+    assert all(float(x["tempo_cliente_ms"]) >= float(x["latencia_servidor_ms"]) > 0 for x in linhas)
+    assert all(x["entrada.media_l"] and x["saida.confianca_geral"] for x in linhas)
+    colunas = set(linhas[0])
+    assert not {c for c in colunas if "leitura" in c and c not in ("saida.leitura_n_digitos", "saida.leitura_suspeita", "saida.confianca_leitura", "saida.votos_distintos_leitura")}
+    assert "saida.numero_medidor" not in colunas and "nome_arquivo" not in colunas
+
+
+# ---------- dashboard ----------
+
+def test_dashboard_sobe_e_calcula(tmp_path):
+    from streamlit.testing.v1 import AppTest
+
+    _coletas_sinteticas(tmp_path)
+    app = AppTest.from_file(str(PASTA / "dashboard.py"), default_timeout=120)
+    app.run()
+    app.text_input[0].set_value(str(tmp_path)).run()
+    assert not app.exception and not app.error
+    subtitulos = [s.value for s in app.subheader]
+    assert any("entrada.media_l" in s and "KS" in s for s in subtitulos)
+    assert any("saida.confianca_geral" in s and "PSI" in s for s in subtitulos)
+    metricas = {m.label: m.value for m in app.metric}
+    dados = comum.ler_coletas(tmp_path)
+    assert float(metricas["PSI"]) == pytest.approx(relatorio_drift.analisar(dados, "saida.confianca_geral")["psi"], abs=1e-4)
+    app.selectbox[0].set_value("saida.funcao").run()
+    assert not app.exception and any("saida.funcao" in s.value for s in app.subheader)
+
+
+def test_dashboard_com_as_coletas_versionadas():
+    """Sem argumento nenhum, o painel abre sobre coletas/ (o que o professor vai rodar)."""
+    from streamlit.testing.v1 import AppTest
+
+    app = AppTest.from_file(str(PASTA / "dashboard.py"), default_timeout=120)
+    app.run()
+    assert not app.exception and not app.error
+    assert len(app.metric) >= 8
