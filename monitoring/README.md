@@ -16,6 +16,10 @@ O que foi acrescentado, em uma frase cada:
   referência montado à mão, com resultado real mais abaixo.
 - **Modo simulado** (`BACKEND=simulado`): o mesmo serviço, sem precisar do Ollama, para gerar carga em máquina sem GPU.
 
+**AV2 (estatísticas de monitoramento):** percentis do tempo de resposta, KS e PSI entre um conjunto de referência e um de
+produção com fotos reais, e dashboard Streamlit, em [`estatisticas/`](estatisticas/README.md)
+([relatório](estatisticas/RELATORIO.md)).
+
 ## Mapa: item do enunciado → onde está
 
 | item | pontos | onde |
@@ -612,7 +616,7 @@ Os limiares são pontos de partida; o primeiro mês de dados reais deve recalibr
 
 ```bash
 uv run pytest -v                                         # tudo (os de tests/test_api.py precisam do Ollama)
-just testar-monitoramento                                # sem Ollama (ou: uv run pytest tests/test_monitoramento.py tests/test_drift.py tests/test_votacao.py -v)
+just testar-monitoramento                                # sem Ollama (ou: uv run pytest tests/test_monitoramento.py tests/test_drift.py tests/test_votacao.py tests/test_estatisticas.py -v)
 ```
 
 [`tests/test_monitoramento.py`](../tests/test_monitoramento.py) sobe o serviço de verdade no modo simulado, com o log numa pasta

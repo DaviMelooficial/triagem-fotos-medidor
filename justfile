@@ -29,9 +29,9 @@ serve porta=PORTA_API:
 testar:
     uv run pytest -v
 
-# Roda só os testes que não precisam do Ollama (monitoramento no modo simulado, KS/PSI, votação)
+# Roda só os testes que não precisam do Ollama (monitoramento no modo simulado, KS/PSI, votação, estatísticas da AV2)
 testar-monitoramento:
-    uv run pytest -v tests/test_monitoramento.py tests/test_drift.py tests/test_votacao.py
+    uv run pytest -v tests/test_monitoramento.py tests/test_drift.py tests/test_votacao.py tests/test_estatisticas.py
 
 # Envia uma foto de exemplo para a API já rodando (abra "just serve" em outro terminal)
 demo foto="exemplos/01_display_registro_103.jpg" porta=PORTA_API:
@@ -119,3 +119,31 @@ privacidade:
         exit 1
     fi
     echo "OK: nenhum termo proibido nem foto fora de exemplos/ (exceto o print do Swagger), nos arquivos e no histórico"
+
+# --- Estatísticas de monitoramento, AV2 (detalhes em monitoring/estatisticas/README.md) ---
+
+# Monta referência e produção a partir das fotos reais de campo (listas com caminhos ficam fora do git)
+conjuntos BASE ROTULOS *opcoes="":
+    uv run python monitoring/estatisticas/montar_conjuntos.py --base "{{BASE}}" --rotulos "{{ROTULOS}}" {{opcoes}}
+
+# Submete referência e produção intercaladas ao /extrair na PORTA_API, em série; fonte real ou publico
+coletar fonte="real" *opcoes="":
+    uv run python monitoring/estatisticas/coletar.py --fonte {{fonte}} --url http://localhost:{{PORTA_API}} {{opcoes}}
+
+# Percentis, IC, SLA, boxplot e violino do tempo de resposta (padrão: lê coletas/, grava em saida/)
+latencia *opcoes="":
+    uv run python monitoring/estatisticas/relatorio_latencia.py {{opcoes}}
+
+# KS da variável de entrada e PSI da de saída, com o anexo das demais (padrão: lê coletas/, grava em saida/)
+drift *opcoes="":
+    uv run python monitoring/estatisticas/relatorio_drift.py {{opcoes}}
+
+# Caminho 100 % reproduzível, sem fotos reais: precisa de "just serve-simulado" aberto em outro terminal
+estatisticas-publico n="150":
+    uv run python monitoring/estatisticas/coletar.py --fonte publico --n {{n}} --url http://localhost:{{PORTA_API}}
+    uv run python monitoring/estatisticas/relatorio_latencia.py --entrada monitoring/estatisticas/saida --prefixo publico_ --saida monitoring/estatisticas/saida/publico --sla-ms 400 --sla-ms 1500
+    uv run python monitoring/estatisticas/relatorio_drift.py --entrada monitoring/estatisticas/saida --prefixo publico_ --saida monitoring/estatisticas/saida/publico
+
+# Painel Streamlit sobre as coletas versionadas (http://localhost:8501); não precisa do serviço nem das fotos
+dashboard porta="8501":
+    uv run streamlit run monitoring/estatisticas/dashboard.py --server.port {{porta}} --server.headless true --browser.gatherUsageStats false
