@@ -278,3 +278,16 @@ def test_dashboard_com_as_coletas_versionadas():
     app.run()
     assert not app.exception and not app.error
     assert len(app.metric) >= 8
+
+
+def test_coleta_aborta_se_a_maquina_muda_de_estado():
+    linhas = [{"ordem": i, "tempo_cliente_ms": 6000.0, "energia": "AC", "pouca_energia": "0"} for i in range(1, 21)]
+    coletar.conferir_bloco(linhas, vigiar=True, fator=2)  # estável: segue
+    lento = linhas[:10] + [dict(x, tempo_cliente_ms=12500.0) for x in linhas[10:]]
+    with pytest.raises(coletar.ColetaAbortada, match="mediana do bloco"):
+        coletar.conferir_bloco(lento, vigiar=True, fator=2)
+    for chave, valor in (("energia", "bateria"), ("pouca_energia", "1")):
+        mudou = linhas[:-1] + [dict(linhas[-1], **{chave: valor})]
+        with pytest.raises(coletar.ColetaAbortada, match="energia mudou"):
+            coletar.conferir_bloco(mudou, vigiar=True, fator=2)
+    coletar.conferir_bloco(lento, vigiar=False, fator=2)  # sem --vigiar não aborta
