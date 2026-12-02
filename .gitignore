@@ -27,3 +27,6 @@ monitoring/saida/
 
 # Estatísticas da AV2: saída padrão dos relatórios e coletas do caminho público (as da entrega ficam em coletas/ e resultados/)
 monitoring/estatisticas/saida/
+
+# coleta interrompida (Ctrl+C) grava parciais; nao versionar
+monitoring/estatisticas/coletas/*.parcial.csv
