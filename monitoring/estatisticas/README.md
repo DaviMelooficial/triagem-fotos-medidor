@@ -29,10 +29,10 @@ O relatório com os resultados está em [`RELATORIO.md`](RELATORIO.md); a biblio
 
 | arquivo | o que faz |
 |---|---|
-| [`estatisticas.py`](estatisticas.py) | as contas, sem E/S: percentis (tipo 7), IC bootstrap, SLA, ECDF, KS, valor crítico, massas por categoria e por quantis, PSI, KL, ruído do PSI e a regra contínua/discreta |
+| [`estatisticas.py`](estatisticas.py) | as contas, sem E/S: percentis (tipo 7), IC bootstrap, SLA, ECDF, KS, valor crítico, massas por categoria, PSI (com ε e com Jeffreys), KL, ruído do PSI e a regra contínua/discreta |
 | [`comum.py`](comum.py) | leitura dos CSVs de coleta, estilo dos gráficos, SVG reproduzível |
 | [`montar_conjuntos.py`](montar_conjuntos.py) | sorteia referência e produção das fotos reais; grava as listas (fora do git) e o manifesto anônimo |
-| [`coletar.py`](coletar.py) | submete um conjunto ao `/extrair` em série, mede o tempo no cliente e junta o rastro do servidor |
+| [`coletar.py`](coletar.py) | submete os conjuntos ao `/extrair` em série, mede o tempo no cliente e junta o rastro do servidor |
 | [`relatorio_latencia.py`](relatorio_latencia.py) | parte 1: percentis, IC, SLA, boxplot, violino |
 | [`relatorio_drift.py`](relatorio_drift.py) | partes 2 e 3: KS, PSI, KL, ECDF, barras, anexo com todas as variáveis |
 | [`dashboard.py`](dashboard.py) | painel Streamlit |
@@ -177,7 +177,8 @@ vazio na produção). Nenhum nome de arquivo, número de medidor ou leitura.
 | `--pasta`, `--prefixo` | `coletas/` e vazio (real); `saida/` e `publico_` (público) | onde gravar `<prefixo>referencia.csv` e `<prefixo>producao.csv` |
 | `--aquecer` | 0 | pedidos descartados antes (fotos de exemplos/; o primeiro carrega o modelo na GPU) |
 | `--timeout` | 900 | segundos por pedido |
-| `--vigiar` | desligado | (macOS) aborta **sem gravar** se a máquina sair da tomada ou ligar o modo de pouca energia |
+| `--vigiar` | desligado | (só macOS; em outro sistema recusa com "plataforma não suportada") aborta **sem gravar** se a máquina sair da tomada ou ligar o modo de pouca energia |
+| `--sobrescrever` | desligado | permite gravar por cima de `coletas/referencia.csv` e `coletas/producao.csv` (os números do relatório); sem ele o script recusa e pede `--pasta` |
 | `--fator` | 2 | alarme de latência: bloco de 10 pedidos com mediana acima de `fator` × a do primeiro bloco |
 
 **Intercalação.** Os 300 pedidos (150 de cada conjunto) são embaralhados juntos com a seed e enviados **um por vez**
@@ -192,10 +193,18 @@ servidor `GET /monitor/variaveis?carga_id=...` e junta, pelo `x-request-id`, a l
 `latencia_total_s` (vira `latencia_servidor_ms`) e todas as variáveis de entrada e saída. Confere que o sha256 que o
 servidor viu é o da foto enviada. A resposta do serviço (que tem número e leitura) não é gravada.
 
-**Vigia.** A cada 10 pedidos lê, pelo `pmset` (sem sudo), a fonte de energia, o `lowpowermode` e o aviso térmico, e
-grava em cada linha do bloco. Com `--vigiar`, energia fora de "AC" ou `lowpowermode` ≠ 0 aborta a coleta sem gravar nada.
+**Vigia.** A energia **não** é lida a cada pedido: no início e no fim de cada bloco de 10 pedidos o script lê, pelo
+`pmset` (sem sudo), a fonte de energia, o `lowpowermode` e o aviso térmico, e grava essa leitura em cada linha do bloco
+(o último bloco pode ser menor que 10). Com `--vigiar`, energia fora de "AC" ou `lowpowermode` ≠ 0 aborta a coleta sem gravar nada.
 A latência só **alarma** (coluna `alarme_latencia` e aviso na tela): ficar mais lento sob carga contínua é comportamento
-real do servidor e vai para o relatório.
+real do servidor e vai para o relatório. A linha de base do alarme é o **primeiro** bloco: se ele for medido com a
+máquina fria, quase todos os blocos seguintes alarmam (foi o caso da coleta versionada; ver Limitações no relatório).
+
+**O que é gravado e quando.** Os tempos do cliente são gravados assim que o último pedido volta, **antes** de pedir o
+rastro ao servidor: se juntar o rastro falhar (servidor caiu, sha256 divergente), os CSVs ficam com as colunas do
+cliente e o script avisa. Com Ctrl+C no meio da corrida, o que já foi medido vai para `<prefixo><conjunto>.parcial.csv`.
+Abortar pela vigia não grava nada. Rodar de novo sem `--pasta` apontaria para `coletas/`, que é versionado; por isso o
+script recusa sobrescrever os CSVs que já estão lá sem `--sobrescrever`.
 
 Colunas do CSV: `conjunto, ordem, ordem_corrida, segundos_desde_inicio, sha256, http_status, tempo_cliente_ms,
 parede_menos_cliente_ms, request_id, carga_id, energia, pouca_energia, termico, alarme_latencia, latencia_servidor_ms`
@@ -235,14 +244,15 @@ não aceita `.png` fora de `exemplos/`.
 
 O teste sai da **regra do enunciado** (`estatisticas.tipo_variavel`), não do nome do argumento:
 
-- texto ou booleano → discreta;
+- texto ou booleano → discreta; códigos com zero à esquerda (`03`, `103` misturados) são texto, não número;
 - só inteiros → contínua se máx − mín > 100 (ex.: `entrada.bytes`), senão discreta (ex.: `saida.leitura_n_digitos`);
 - reais → contínua (reais não negativos, como a luminância 0–255), exceto quando têm no máximo 10 valores distintos, o
   que denuncia uma grade discreta: `saida.confianca_geral` só vale 1/3, 2/3 ou 1 (votos de 3 respostas).
 
 **Contínua → KS.** D = maxₓ |F_ref(x) − F_prod(x)|, com F a ECDF; o relatório mostra D, o x onde ele acontece, F_ref e
 F_prod nesse x, o p-valor de `scipy.stats.ks_2samp` (exato em amostras pequenas, assintótico nas grandes) e o valor
-crítico c(α)·√((n + m)/(nm)), c(0,05) = √(−ln(0,025)/2) = 1,358. Também a regra didática da aula 003 (alerta se D ≥ 0,10).
+crítico c(α)·√((n + m)/(nm)), c(0,05) = √(−ln(0,025)/2) = 1,358. A coluna "rejeita H0" usa o p-valor do scipy; o
+valor crítico é a aproximação assintótica e serve de referência (perto da fronteira os dois podem discordar). Também a regra didática da aula 003 (alerta se D ≥ 0,10).
 
 **Discreta → PSI.** Faixas = as próprias categorias. Com p = massas da referência e q = da produção:
 
@@ -253,7 +263,9 @@ PSI = Σ (q_b − p_b) · ln(q_b / p_b)
 ```
 
 Massa zero daria ln(0): como na aula 008, cada massa vira max(massa, ε), ε = 10⁻⁶, sem renormalizar (a identidade com
-a KL continua exata, porque é algébrica). Leitura: < 0,10 estável; 0,10–0,25 moderado (investigar); > 0,25 mudança
+a KL continua exata, porque é algébrica). Ao lado sai o **PSI com Jeffreys**: soma 0,5 a cada contagem antes de
+dividir (estimador de Krichevsky e Trofimov, 1981), o que mantém o termo de uma faixa vazia limitado pelo tamanho da
+amostra em vez de depender do ε. A coluna `leitura` do anexo e o cartão do painel usam o PSI com Jeffreys. Leitura: < 0,10 estável; 0,10–0,25 moderado (investigar); > 0,25 mudança
 forte (Siddiqi, 2006; a aula 008 calibra o corte forte em 0,50 para o painel dela). O relatório também traz o **PSI
 esperado sem drift**, (k − 1)(1/n + 1/m), e o limite de ruído de 95 %, (1/n + 1/m)·χ²₉₅(k − 1) (aproximação
 qui-quadrado; Yurdakul, 2018): PSI abaixo disso é indistinguível de acaso de amostragem. Saídas: `drift.md`,

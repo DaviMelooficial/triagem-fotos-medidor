@@ -68,12 +68,16 @@ cliente. IC 95 % por bootstrap (10.000 reamostras).
   distribuição, e é por isso que SLA e monitoramento usam percentis.
 - **Referência x produção: a mesma latência.** Medianas de 14,17 e 14,12 s; p95 de 16,7 e 17,5 s com ICs que se
   sobrepõem quase inteiros. A produção é um pouco mais dispersa (IQR 2,2 contra 1,5 s): fotos sem display ou ilegíveis
-  fazem o modelo responder às vezes mais curto, às vezes mais longo. Como os pedidos foram intercalados, essa diferença
-  é do conjunto, não da hora em que foi medido.
+  fazem o modelo responder às vezes mais curto, às vezes mais longo. Como os pedidos foram intercalados em ordem
+  aleatória, a hora da medida afeta os dois conjuntos igualmente **em expectativa**; nesta corrida, o período de
+  aquecimento (52 primeiros pedidos) teve 30 de referência e 22 de produção, e depois dele as medianas ficam em 14,40 e
+  14,37 s.
 - **p99 é instável com esta amostra**: em 150 pedidos ele se apoia em ~1,5 observação (IC de 17 a 25 s na referência);
-  no total (300), em ~3. O p95 (~15 observações acima) tem IC de ±1 s. Para afirmar algo sobre o p99 seriam precisos
+  no total (300), em ~3. O p95 (~15 observações acima em 300) tem IC de 16,2 a 18,2 s no total, cerca de ±1 s; por
+  conjunto o IC é mais largo e assimétrico (referência: 15,9 a 18,8 s, isto é −0,8/+2,1 s em torno de 16,7). Para afirmar algo sobre o p99 seriam precisos
   milhares de pedidos.
-- **Cliente x servidor: diferença de 4 ms na mediana** (tabela completa em `resultados/latencia.md`). O tempo é quase todo
+- **Cliente x servidor: ~4 ms por pedido** (mediana das diferenças pareadas, 4,4 ms; a diferença entre as duas medianas
+  é 3,3 ms; tabela completa em `resultados/latencia.md`). O tempo é quase todo
   do modelo: a mediana de `latencia_modelo_s` (só as 3 chamadas ao Ollama) é 14,13 s, e o resto (HTTP, upload de ~25 KB,
   validação, variáveis da foto, log) fica em ~33 ms. Medir no cliente ou no servidor dá a mesma conclusão aqui porque
   cliente e servidor estão na mesma máquina; numa rede de verdade o cliente veria também a latência da rede.
@@ -95,13 +99,18 @@ todos os 30 blocos em `resultados/latencia.md`). Nos primeiros 52 pedidos (até 
 13,2 s; nos 248 seguintes, mediana de 14,4 s, p95 de 17,6 s e p99 de 20,5 s. A energia ficou o tempo todo na tomada,
 sem modo de pouca energia e sem aviso térmico no `pmset`. A forma (subida rápida, depois patamar) e o fato de ser um
 MacBook Air **sem ventoinha** sob GPU contínua apontam para **redução de frequência por temperatura**. **Não está
-confirmado**: o `pmset` não dá a temperatura nem a frequência da GPU sem `sudo`, e ele não registrou aviso. A primeira
-chamada de cada pedido (que processa a imagem) é a que mais cresceu (4 → 10 s); a 2ª e a 3ª reaproveitam o
-processamento da imagem e foram de 1 para ~2,3 s.
+confirmado**: o `pmset` não dá a temperatura nem a frequência da GPU sem `sudo`, e ele não registrou aviso. Na mediana
+de cada bloco, a primeira chamada de cada pedido (que processa a imagem) foi de 4,1 para ~10 s e a 2ª e a 3ª (que
+reaproveitam o processamento da imagem) de 1,1 para ~2,3 s. Em termos relativos o crescimento é parecido (×2,3 na 1ª,
+×2,2 nas demais, comparando o 1º bloco com os pedidos depois do minuto 8): é o que se espera de uma **redução global de
+frequência**, e não de uma etapa específica que piorou. A segunda rodada descartada (sem registro de energia por pedido)
+chegou ao mesmo patamar, ~13 s a partir do minuto 4, o que reforça que o efeito é da máquina sob carga e não desta
+corrida.
 
 Consequência para a leitura dos percentis: **o p95 e o p99 acima descrevem este servidor em carga contínua**, já aquecido.
 É o caso relevante para a operação (lotes de milhares de fotos), mas não é o tempo de uma foto isolada com a máquina
-fria (~6 s). A intercalação garante que referência e produção sofreram o mesmo efeito.
+fria (~6 s). A intercalação torna referência e produção equivalentes em expectativa quanto a esse efeito (ver acima:
+30 contra 22 pedidos no aquecimento, medianas iguais depois dele).
 
 ### SLA
 
@@ -110,8 +119,8 @@ de 400 ms (o mais rápido levou 5,2 s). O motivo está na arquitetura, não em c
 
 - cada foto faz **3 chamadas** em sequência a um modelo de visão e linguagem de 4,4 bilhões de parâmetros (a votação da
   confiança precisa das 3);
-- em cada chamada o modelo processa a imagem e gera a resposta **um token por vez**; a 1ª chamada sozinha levou de 4 a
-  10 s aqui, e as outras duas 1 a 2,5 s cada;
+- em cada chamada o modelo processa a imagem e gera a resposta **um token por vez**; a 1ª chamada sozinha tem mediana
+  de 9,5 s (medianas de bloco de 4,1 s no início a ~10 s depois do aquecimento), e as outras duas ~1 a 2,5 s cada;
 - há **um** servidor de modelo numa GPU de notebook, atendendo um pedido por vez.
 
 400 ms é um alvo para APIs que leem um banco ou rodam um modelo pequeno. Para chegar nessa ordem de grandeza seria
@@ -121,7 +130,7 @@ atual, as alavancas e o ganho esperado, medidos ou estimados com estes dados:
 
 | alavanca | efeito esperado |
 |---|---|
-| `N_RESPOSTAS=1` (sem votação) | ~1/2 do tempo (só a 1ª chamada, 4-10 s); perde a confiança por campo, que decide a revisão |
+| `N_RESPOSTAS=1` (sem votação) | ~2/3 do tempo: a 1ª chamada é 67 % da mediana de `latencia_modelo_s` (9,5 de 14,1 s), p95 ~11,5-12 s; perde a confiança por campo, que decide a revisão |
 | GPU de servidor, com ventoinha | elimina o patamar de aquecimento: ~6 s por foto, o tempo dos primeiros pedidos |
 | fila e vários workers/GPUs | não reduz o tempo de cada foto, mas aumenta o número de fotos por hora |
 | modelo menor ou OCR específico | o único caminho para a casa das centenas de ms |
@@ -158,9 +167,13 @@ A regra está em `estatisticas.tipo_variavel` e o dashboard a aplica a qualquer 
 
 D = máx |F_ref(x) − F_prod(x)| é a maior distância vertical entre as duas distribuições acumuladas: em L = 130, 57 % das
 fotos da referência e 50 % das da produção são mais escuras que isso. **D = 0,073 está bem abaixo do valor crítico 0,157**
-(o D que, com 150 contra 150, teria 5 % de chance de aparecer sem diferença nenhuma), e o p-valor é 0,82. Também fica
-abaixo do limiar didático da aula 003 (D ≥ 0,10). **Não há drift de luminância** entre maio e julho: as fotos vêm do
-mesmo aplicativo, com a mesma resolução e condições de luz parecidas. As duas ECDFs quase se sobrepõem; a referência tem
+(o D que, com 150 contra 150, teria 5 % de chance de aparecer sem diferença nenhuma), e o p-valor é 0,82. A decisão
+"rejeita H0" usa o p-valor do `scipy.stats.ks_2samp` (exato nestes tamanhos); o valor crítico mostrado é a fórmula
+assintótica c(α)·√((n+m)/(nm)), que serve de referência visual e pode diferir do exato bem perto da fronteira. Também fica
+abaixo do limiar didático da aula 003 (D ≥ 0,10). **Não detectamos diferença de luminância entre a referência curada
+e a produção.** Isso não prova que ela não existe: com 150 contra 150, o KS a 5 % só descarta diferenças de D ≳ 0,16, e
+o desenho mistura dois fatores (período, maio x julho, e curadoria, display legível x sorteio), que este teste não
+separa. As fotos vêm do mesmo aplicativo, com a mesma resolução e condições de luz parecidas. As duas ECDFs quase se sobrepõem; a referência tem
 um pouco mais de fotos muito escuras (10 com L < 80, contra 3).
 
 Isso não quer dizer que a entrada não mudou. No anexo, outras variáveis da foto **rejeitam H0**: croma (D = 0,23,
@@ -195,16 +208,21 @@ KL(prod‖ref) = 0,0410; soma = 0,0818 = PSI**. O teste `test_psi_igual_kl_simet
 faixa vazia.
 
 **Leitura.** PSI = 0,082 < 0,10: **estável** pelos cortes usuais (Siddiqi, 2006). Mas não é zero: a produção tem mais
-respostas com só 1 de 3 votos (54 % contra 40 %), e metade do PSI vem dessa faixa. Para saber se 0,082 é mudança
+respostas com só 1 de 3 votos (54 % contra 40 %), e 51 % do PSI vem dessa faixa. Para saber se 0,082 é mudança
 ou acaso, comparamos com o **PSI esperado sem drift nenhum**, só pela amostragem, que é (k − 1)(1/n + 1/m) = 0,027,
-com limite de 95 % em 0,080 (aproximação qui-quadrado; Yurdakul, 2018): **o PSI observado está no limite do ruído**.
-Conclusão: há indício de que o modelo hesita mais nas fotos de julho, coerente com a produção ter fotos sem display, mas
-com 150 fotos de cada lado o PSI não separa isso do acaso.
+com limite de 95 % em 0,080 (aproximação qui-quadrado; Yurdakul, 2018). **O observado (0,0818) fica ligeiramente acima
+desse limite**: n_ef·PSI = 75 × 0,0818 = 6,1 contra χ²(2) dá p ≈ 0,046, e o qui-quadrado de homogeneidade na tabela
+3×2 dá p = 0,048. Conclusão: estável pelo corte de 0,10, mas **marginalmente acima do ruído (p ≈ 0,05)**: uma mudança
+pequena, concentrada na faixa 1/3, coerente com a produção ter fotos sem display e o modelo hesitar mais nelas. Como
+olhamos ~12 variáveis de saída, um p de 0,05 numa delas não é conclusivo por si só (com Bonferroni não seria
+significativo); vale como hipótese a acompanhar num lote maior.
 
-**Suavização.** Com ε = 10⁻⁶ (o da aula 008) o PSI é 0,0818; com **Laplace** (+0,5 em cada contagem antes de dividir) é
-**0,0803**. Aqui nenhuma faixa está vazia e os dois quase coincidem. A diferença aparece quando uma faixa tem 0 de um
-lado: o termo dela vira ≈ q·ln(q/ε) e cresce sem limite à medida que ε diminui, enquanto o de Laplace fica limitado pelo
-tamanho da amostra. No anexo, `saida.funcao` tem 18 faixas vazias e o PSI vai de **1,80 (ε) para 0,64 (Laplace)**; no
+**Suavização.** Com ε = 10⁻⁶ (o da aula 008) o PSI é 0,0818; com o estimador de **Jeffreys** (+0,5 em cada contagem
+antes de dividir; Krichevsky e Trofimov, 1981, o usam para probabilidades de categorias) é **0,0803**. Aqui nenhuma
+faixa está vazia e os dois quase coincidem. A diferença aparece quando uma faixa tem 0 de um lado: o termo dela vira
+≈ q·ln(q/ε) e cresce sem limite à medida que ε diminui, enquanto o de Jeffreys fica limitado pelo tamanho da amostra.
+Por isso a coluna `leitura` do anexo e o cartão do painel usam o PSI com Jeffreys. No anexo, `saida.funcao` (código da
+função, lido como texto) tem 20 de 29 faixas vazias de um lado e o PSI vai de **1,92 (ε) para 0,65 (Jeffreys)**; no
 caminho público, a referência não tem nenhuma confiança 1/3 e só essa faixa dá 0,66 do PSI com ε. As duas versões
 acusam mudança forte em `funcao`, mas o tamanho do número com ε é efeito do ε, não da mudança.
 
@@ -226,8 +244,13 @@ convencionais, mas não é um teste de hipótese. Por isso acrescentamos o PSI e
 
 ## Limitações
 
-- **n = 150 por conjunto**: suficiente para o p95 e para o KS detectar D acima de 0,16, mas não para o p99 (IC de ±4 s)
-  nem para separar um PSI de 0,08 do ruído.
+- **n = 150 por conjunto**: suficiente para o p95 e para o KS detectar D acima de ~0,16, mas não para o p99 (IC de 17 a
+  25 s na referência) nem para decidir se um PSI de 0,08, marginalmente acima do ruído (p ≈ 0,05), é mudança real.
+- **Alarme de latência relativo ao 1º bloco**: o `coletar.py` compara cada bloco de 10 com o primeiro, que foi medido com
+  a máquina fria (6,3 s). Por isso 25 dos 30 blocos acusaram alarme: ele mede o aquecimento, não uma degradação.
+  Os dados gravados ficaram como estão; numa próxima coleta, a linha de base deveria ser um bloco já aquecido.
+- **Energia lida a cada 10 pedidos**: o estado do `pmset` é lido no fim de cada bloco e vale para o bloco inteiro; uma
+  troca rápida de energia dentro de um bloco e de volta não seria vista.
 - **Uma máquina, um dia, uma corrida**: os tempos valem para um MacBook Air M5 em carga contínua, cliente e servidor no
   mesmo computador. Outra GPU, outra temperatura ambiente ou uma rede no meio mudam os números. O aquecimento é
   hipótese provável, não medida (sem acesso à temperatura).
@@ -251,5 +274,5 @@ Feito com Claude Code (Claude Opus 5.5) a partir do desenho da equipe: conjuntos
 execução corrigiu no caminho: a primeira coleta rodou com a máquina na bateria e em modo de pouca energia, e a segunda
 mudou de estado no meio. As duas foram descartadas, e o script passou a gravar a energia por pedido e a abortar quando
 ela muda. O aquecimento sob carga contínua só apareceu com a latência registrada por ordem do pedido; daí a intercalação
-dos conjuntos. Na Parte 1 o PSI com ε saía inflado em variáveis com faixa vazia; daí a versão com Laplace ao lado. Todos
+dos conjuntos. Na Parte 1 o PSI com ε saía inflado em variáveis com faixa vazia; daí a versão com Jeffreys ao lado. Todos
 os números deste relatório saem dos CSVs de `coletas/` pelos scripts desta pasta.

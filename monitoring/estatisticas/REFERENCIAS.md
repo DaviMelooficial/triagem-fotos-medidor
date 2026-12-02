@@ -41,6 +41,10 @@ YURDAKUL, B. **Statistical properties of population stability index**. 2018. Tes
 Western Michigan University, Kalamazoo, 2018. [distribuição do PSI sob H0, aproximação qui-quadrado usada no
 "PSI esperado sem drift" e no ruído de 95 %]
 
+KRICHEVSKY, R.; TROFIMOV, V. The performance of universal encoding. **IEEE Transactions on Information Theory**,
+v. 27, n. 2, p. 199-207, 1981. DOI: 10.1109/TIT.1981.1056331. [estimador +1/2 por contagem (Jeffreys), usado no PSI
+com faixa vazia]
+
 TAPLIN, R.; HUNT, C. The population accuracy index: a new measure of population stability for model monitoring.
 **Risks**, v. 7, n. 2, art. 53, 2019. DOI: 10.3390/risks7020053. [limites do PSI; citado no material da aula 008]
 
