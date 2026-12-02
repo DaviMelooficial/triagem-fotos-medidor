@@ -51,7 +51,7 @@ def secao_latencia(dados: dict[str, list[dict]]) -> None:
         st.subheader("Tempo de resposta")
         medida = st.radio("ponto de medida", list(relatorio_latencia.MEDIDAS), horizontal=True)
         percentil = st.select_slider("percentil do SLA", options=[50, 90, 95, 99], value=95)
-        limite = st.slider("limite do SLA (ms)", min_value=100, max_value=60_000, value=15_000, step=100)
+        limite = st.slider("limite do SLA (ms)", min_value=100, max_value=60_000, value=20_000, step=100)
     resultado = relatorio_latencia.calcular(dados, [float(limite)], percentil)
     linhas = []
     for (conjunto, med), r in resultado["grupos"].items():
@@ -74,6 +74,11 @@ def secao_latencia(dados: dict[str, list[dict]]) -> None:
         st.pyplot(relatorio_latencia.figura_latencia(dados, "boxplot", [float(limite)], (medida,)))
     with col2:
         st.pyplot(relatorio_latencia.figura_latencia(dados, "violino", [float(limite)], (medida,)))
+    if relatorio_latencia.por_ordem(dados):
+        st.subheader("Ao longo da corrida")
+        st.pyplot(relatorio_latencia.figura_ordem(dados))
+        st.caption("Referência e produção foram intercaladas numa corrida só: os dois conjuntos sofrem o mesmo aquecimento "
+                   "da máquina. Uma mediana móvel que sobe indica que o servidor fica mais lento sob carga contínua.")
 
 
 def mostrar_ks(dados: dict[str, list[dict]], r: dict) -> None:
@@ -102,14 +107,18 @@ def mostrar_psi(r: dict) -> None:
     c1.metric("PSI", f"{r['psi']:.4f}")
     c2.metric("KL(ref || prod)", f"{r['kl_ref_prod']:.4f}")
     c3.metric("KL(prod || ref)", f"{r['kl_prod_ref']:.4f}")
-    c4.metric("PSI esperado sem drift", f"{r['psi_esperado_sem_drift']:.4f}")
+    c4.metric("PSI com Laplace (+0,5)", f"{r['psi_laplace']:.4f}")
     st.dataframe([
-        {"faixa": f, "n ref": a, "n prod": b, "p (ref)": round(p, 4), "q (prod)": round(q, 4), "(q - p) ln(q/p)": round(t, 4)}
-        for f, a, b, p, q, t in zip(r["faixas"], r["contagem_ref"], r["contagem_prod"], r["p_ref"], r["p_prod"], r["contribuicao"])
+        {"faixa": f, "n ref": a, "n prod": b, "p (ref)": round(p, 4), "q (prod)": round(q, 4), "(q - p) ln(q/p)": round(t, 4),
+         "idem com Laplace": round(tl, 4)}
+        for f, a, b, p, q, t, tl in zip(r["faixas"], r["contagem_ref"], r["contagem_prod"], r["p_ref"], r["p_prod"], r["contribuicao"],
+                                        r["contribuicao_laplace"])
     ], hide_index=True)
     st.pyplot(relatorio_drift.figura_psi(r))
     st.caption(f"PSI = KL(ref||prod) + KL(prod||ref) = {r['kl_ref_prod']:.4f} + {r['kl_prod_ref']:.4f} = "
-               f"{r['kl_simetrizada']:.4f} (eps = {r['eps']:g}). Ruído de amostragem (95 %) sem drift: {r['psi_ruido_95']:.4f}.")
+               f"{r['kl_simetrizada']:.4f} (eps = {r['eps']:g}). Com Laplace (+0,5 por contagem) o PSI é {r['psi_laplace']:.4f}: "
+               "difere muito do eps quando alguma faixa está vazia. PSI esperado sem drift: "
+               f"{r['psi_esperado_sem_drift']:.4f}; ruído de amostragem (95 %): {r['psi_ruido_95']:.4f}.")
 
 
 def secao_drift(dados: dict[str, list[dict]]) -> None:

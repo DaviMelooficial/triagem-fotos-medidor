@@ -16,7 +16,10 @@ PSI (Population Stability Index) com massas p (referência) e q (produção) nas
         = sum_b q_b ln(q_b / p_b) + sum_b p_b ln(p_b / q_b) = KL(q || p) + KL(p || q),
 a divergência de Kullback-Leibler simetrizada (divergência J de Jeffreys). A identidade é algébrica: vale para
 quaisquer massas positivas, inclusive depois da suavização. Faixa vazia daria ln(0): como na aula 008, cada massa vira
-max(massa, eps) com eps = 1e-6 antes da conta (sem renormalizar).
+max(massa, eps) com eps = 1e-6 antes da conta (sem renormalizar). Com faixa vazia num lado, o termo dela vale
+~ q ln(q / 1e-6), ou seja, o PSI passa a depender do eps escolhido. Por isso também calculamos o PSI com suavização de
+Laplace: soma-se 0,5 a cada CONTAGEM antes de dividir (massa = (c + 0,5) / (n + 0,5 k)), o que equivale a supor meia
+observação em toda faixa; o termo da faixa vazia fica limitado pelo tamanho da amostra, não por um eps arbitrário.
 """
 
 from __future__ import annotations
@@ -29,6 +32,7 @@ from scipy import stats
 
 PERCENTIS = (25, 50, 75, 90, 95, 99)
 EPS_PSI = 1e-6  # o mesmo da aula 008 (psi.py: EPS_DEFAULT)
+LAPLACE = 0.5  # alternativa: +0,5 em cada contagem antes de virar massa (suavização de Laplace/Jeffreys)
 PSI_ESTAVEL, PSI_FORTE = 0.10, 0.25  # cortes clássicos de scorecard (Siddiqi 2006; Yurdakul 2018)
 PSI_FORTE_AULA = 0.50  # corte calibrado no painel da aula 008 (alert_psi.py)
 D_ALERTA_AULA = 0.10  # regra didática da aula 003 (alert_rule.py): alerta se D >= 0,10
@@ -245,7 +249,16 @@ def psi_detalhado(massas: dict, eps: float = EPS_PSI) -> dict:
     termos = (b - a) * np.log(b / a)
     kl_ref_prod, kl_prod_ref = kl(massas["p_ref"], massas["p_prod"], eps), kl(massas["p_prod"], massas["p_ref"], eps)
     valor = float(termos.sum())
+    laplace = None
+    if "contagem_ref" in massas:
+        cr = np.asarray(massas["contagem_ref"], dtype=float) + LAPLACE
+        cp = np.asarray(massas["contagem_prod"], dtype=float) + LAPLACE
+        pr, pp = cr / cr.sum(), cp / cp.sum()
+        laplace = {"psi_laplace": float(((pp - pr) * np.log(pp / pr)).sum()),
+                   "kl_simetrizada_laplace": float((pr * np.log(pr / pp)).sum() + (pp * np.log(pp / pr)).sum()),
+                   "contribuicao_laplace": ((pp - pr) * np.log(pp / pr)).tolist()}
     return {
+        **(laplace or {}),
         **massas,
         "eps": eps,
         "contribuicao": termos.tolist(),

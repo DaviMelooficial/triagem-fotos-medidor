@@ -14,7 +14,8 @@ Uso:
   uv run python monitoring/estatisticas/relatorio_latencia.py                       (lê coletas/, grava em saida/)
   uv run python monitoring/estatisticas/relatorio_latencia.py --saida monitoring/estatisticas/resultados
   uv run python monitoring/estatisticas/relatorio_latencia.py --entrada monitoring/estatisticas/saida --prefixo publico_ --sla-ms 400 --sla-ms 1500
-Saídas: latencia.md, latencia_resumo.csv, latencia_boxplot.svg, latencia_violino.svg.
+Saídas: latencia.md, latencia_resumo.csv, latencia_boxplot.svg, latencia_violino.svg e, se a coleta tem a ordem da
+corrida, latencia_ordem.svg (tempo por ordem do pedido) e a tabela por bloco de 10 pedidos.
 """
 
 from __future__ import annotations
@@ -32,7 +33,7 @@ import comum  # noqa: E402
 import estatisticas as est  # noqa: E402
 
 MEDIDAS = {"cliente": "tempo_cliente_ms", "servidor": "latencia_servidor_ms"}
-SLA_PADRAO = [400.0, 15000.0]  # o exemplo do professor e o SLA proposto para este serviço (ver RELATORIO.md)
+SLA_PADRAO = [400.0, 20000.0]  # o exemplo do professor e o SLA proposto para este serviço (ver RELATORIO.md)
 
 
 def series(dados: dict[str, list[dict]]) -> dict[tuple[str, str], list[float]]:
@@ -60,6 +61,7 @@ def calcular(dados: dict[str, list[dict]], slas: list[float], percentil_sla: flo
         resultado["grupos"][(conjunto, medida)] = resumo
         for limite in slas:
             resultado["slas"].append({"conjunto": conjunto, "medida": medida, **est.avaliar_sla(x, limite, percentil_sla)})
+    resultado["blocos"] = blocos(por_ordem(dados))
     return resultado
 
 
@@ -115,11 +117,61 @@ def figura_latencia(dados: dict[str, list[dict]], tipo: str, slas: list[float], 
     return figura
 
 
+def por_ordem(dados: dict[str, list[dict]]) -> list[dict]:
+    """Pedidos com HTTP 200 na ordem em que foram feitos (coluna ordem_corrida, se a coleta foi intercalada)."""
+    linhas = [x for c in dados.values() for x in c if str(x.get("http_status")) == "200" and x.get("ordem_corrida")]
+    return sorted(linhas, key=lambda x: int(x["ordem_corrida"]))
+
+
+def blocos(linhas: list[dict], tamanho: int = 10) -> list[dict]:
+    """Mediana do tempo (cliente) e das chamadas ao modelo por bloco de pedidos consecutivos da corrida."""
+    saida = []
+    for i in range(0, len(linhas), tamanho):
+        b = linhas[i:i + tamanho]
+        chamadas = [[float(v) for v in str(x.get("saida.latencias_chamadas_s", "")).split("|") if v] for x in b]
+        saida.append({
+            "pedidos": f"{b[0]['ordem_corrida']}-{b[-1]['ordem_corrida']}",
+            "minuto": float(b[0].get("segundos_desde_inicio") or 0) / 60,
+            "mediana_ms": float(np.median([float(x["tempo_cliente_ms"]) for x in b])),
+            "chamada1_s": float(np.median([c[0] for c in chamadas if c])) if any(chamadas) else float("nan"),
+            "demais_chamadas_s": float(np.median([v for c in chamadas for v in c[1:]])) if any(len(c) > 1 for c in chamadas) else float("nan"),
+            "alarme": any(str(x.get("alarme_latencia")) == "1" for x in b),
+            "energia": sorted({f"{x.get('energia')}/lpm {x.get('pouca_energia')}" for x in b}),
+            "termico": sorted({str(x.get("termico")) for x in b}),
+        })
+    return saida
+
+
+def figura_ordem(dados: dict[str, list[dict]]):
+    """Tempo de cada pedido na ordem da corrida, por conjunto, com a mediana móvel de 10: mostra aquecimento ou deriva."""
+    plt = comum.preparar_matplotlib()
+    linhas = por_ordem(dados)
+    figura, eixo = plt.subplots(figsize=(11, 3.8), facecolor="white")
+    for conjunto in ("referencia", "producao"):
+        sub = [x for x in linhas if x["conjunto"] == conjunto]
+        eixo.scatter([int(x["ordem_corrida"]) for x in sub], [float(x["tempo_cliente_ms"]) / 1000 for x in sub], s=9,
+                     color=comum.COR[conjunto], alpha=0.75, label=comum.NOME[conjunto])
+    tempos = np.asarray([float(x["tempo_cliente_ms"]) / 1000 for x in linhas])
+    if tempos.size >= 10:
+        movel = [float(np.median(tempos[max(0, i - 9):i + 1])) for i in range(tempos.size)]
+        eixo.plot([int(x["ordem_corrida"]) for x in linhas], movel, color=comum.TINTA, linewidth=1.5, label="mediana móvel (10)")
+    eixo.set_xlabel("ordem do pedido na corrida", fontsize=8, color=comum.TINTA_FRACA)
+    eixo.set_ylabel("tempo no cliente (s)", fontsize=8, color=comum.TINTA_FRACA)
+    eixo.legend(fontsize=8, frameon=False)
+    comum.estilo(eixo, "Tempo de resposta por ordem do pedido (referência e produção intercaladas)")
+    figura.tight_layout()
+    return figura
+
+
 def graficos(dados: dict[str, list[dict]], saida: Path, slas: list[float]) -> list[Path]:
     caminhos = []
     for tipo in ("boxplot", "violino"):
         figura = figura_latencia(dados, tipo, slas)
         caminhos.append(comum.salvar_svg(figura, saida / f"latencia_{tipo}.svg"))
+        comum.preparar_matplotlib().close(figura)
+    if por_ordem(dados):
+        figura = figura_ordem(dados)
+        caminhos.append(comum.salvar_svg(figura, saida / "latencia_ordem.svg"))
         comum.preparar_matplotlib().close(figura)
     return caminhos
 
@@ -156,6 +208,14 @@ def markdown(resultado: dict, slas: list[float], percentil_sla: float) -> str:
               for s in resultado["slas"]]
     linhas += [comum.tabela_md(["conjunto", "medida", "limite (ms)", f"p{percentil_sla:g} (ms)", "cumpre?", "pedidos acima do limite"], tabela), ""]
     linhas += ["![boxplot](latencia_boxplot.svg)", "", "![violino](latencia_violino.svg)", ""]
+    if resultado.get("blocos"):
+        linhas += ["## Ao longo da corrida (blocos de 10 pedidos consecutivos)", "",
+                   "Mediana do tempo no cliente e das chamadas ao modelo (1ª chamada e as demais, em s), estado de energia e aviso "
+                   "térmico do `pmset` lidos no fim do bloco, e o alarme (mediana acima de 2x a do primeiro bloco).", ""]
+        tabela = [[b["pedidos"], comum.br(b["minuto"], 1), _ms(b["mediana_ms"]), comum.br(b["chamada1_s"], 2), comum.br(b["demais_chamadas_s"], 2),
+                   ", ".join(b["energia"]), ", ".join(b["termico"]), "**sim**" if b["alarme"] else ""] for b in resultado["blocos"]]
+        linhas += [comum.tabela_md(["pedidos", "minuto", "mediana (ms)", "1ª chamada (s)", "demais (s)", "energia", "térmico", "alarme"], tabela),
+                   "", "![por ordem](latencia_ordem.svg)", ""]
     return "\n".join(linhas)
 
 
@@ -188,7 +248,7 @@ def main(argv: list[str] | None = None) -> None:
     texto = markdown(resultado, slas, args.percentil_sla)
     (args.saida / "latencia.md").write_text(texto, encoding="utf-8")
     print(texto)
-    print(f"\ngravado em {args.saida}: latencia.md, latencia_resumo.csv, latencia_boxplot.svg, latencia_violino.svg")
+    print(f"\ngravado em {args.saida}: latencia.md, latencia_resumo.csv e os SVG")
 
 
 if __name__ == "__main__":
