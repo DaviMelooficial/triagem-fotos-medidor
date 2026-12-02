@@ -1,0 +1,30 @@
+variavel,tipo,teste,n_ref,n_prod,estatistica,p_valor_ks,valor_critico_ks,psi_laplace,faixas_vazias,leitura
+entrada.bytes,continua,ks,150,150,0.18,0.0153,0.1568,,,rejeita H0
+entrada.largura,discreta,psi,150,150,0.0,,,0.0,0,estável
+entrada.altura,discreta,psi,150,150,0.0,,,0.0,0,estável
+entrada.megapixels,discreta,psi,150,150,0.0,,,0.0,0,estável
+entrada.razao_aspecto,discreta,psi,150,150,0.0,,,0.0,0,estável
+entrada.bytes_por_pixel,continua,ks,150,150,0.1733,0.0219,0.1568,,,rejeita H0
+entrada.tem_exif,discreta,psi,150,150,0.0,,,0.0,0,estável
+entrada.media_l,continua,ks,150,150,0.0733,0.816,0.1568,,,não rejeita H0
+entrada.media_r,continua,ks,150,150,0.0667,0.894,0.1568,,,não rejeita H0
+entrada.media_g,continua,ks,150,150,0.0667,0.894,0.1568,,,não rejeita H0
+entrada.media_b,continua,ks,150,150,0.0933,0.532,0.1568,,,não rejeita H0
+entrada.contraste_l,continua,ks,150,150,0.2133,0.00211,0.1568,,,rejeita H0
+entrada.croma_medio,continua,ks,150,150,0.2267,0.000863,0.1568,,,rejeita H0
+entrada.nitidez_laplaciano,continua,ks,150,150,0.2067,0.00322,0.1568,,,rejeita H0
+entrada.frac_escuros,continua,ks,150,150,0.1867,0.0106,0.1568,,,rejeita H0
+entrada.frac_estourados,continua,ks,150,150,0.2067,0.00322,0.1568,,,rejeita H0
+entrada.entropia_l,continua,ks,150,150,0.1533,0.0587,0.1568,,,não rejeita H0
+saida.precisa_revisao,discreta,psi,150,150,0.0335,,,0.0328,0,estável
+saida.confianca_geral,discreta,psi,150,150,0.0818,,,0.0803,0,estável
+saida.confianca_numero_medidor,discreta,psi,150,150,0.0375,,,0.0366,0,estável
+saida.confianca_funcao,discreta,psi,150,150,0.0244,,,0.0238,0,estável
+saida.confianca_leitura,discreta,psi,150,150,0.2645,,,0.2583,0,mudança forte
+saida.n_campos_nulos,discreta,psi,150,150,1.0823,,,0.4097,1,mudança forte
+saida.respostas_identicas,discreta,psi,150,150,0.0093,,,0.0092,0,estável
+saida.votos_distintos_leitura,discreta,psi,150,150,0.2645,,,0.2583,0,mudança forte
+saida.funcao,discreta,psi,149,138,1.7994,,,0.6417,18,mudança forte
+saida.leitura_n_digitos,discreta,psi,150,150,1.6974,,,0.5402,2,mudança forte
+saida.numero_medidor_n_caracteres,discreta,psi,150,150,0.817,,,0.5038,3,mudança forte
+saida.leitura_suspeita,discreta,psi,150,150,0.0751,,,0.0716,0,estável
