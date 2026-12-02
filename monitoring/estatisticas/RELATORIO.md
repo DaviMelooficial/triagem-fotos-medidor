@@ -1,5 +1,7 @@
 # Relatório: estatísticas de monitoramento do POST /extrair (AV2)
 
+**Grupo:** Davi Melo (dam3@cesar.school), Elizabete Albuquerque (eba@cesar.school) e Ivan Edward (iers@cesar.school).
+
 Manual de uso dos scripts em [`README.md`](README.md); bibliografia em [`REFERENCIAS.md`](REFERENCIAS.md). Todos os
 números abaixo saem de [`coletas/`](coletas/) (300 pedidos reais) pelos scripts desta pasta, e as tabelas completas
 estão em [`resultados/latencia.md`](resultados/latencia.md) e [`resultados/drift.md`](resultados/drift.md).
